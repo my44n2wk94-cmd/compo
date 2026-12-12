@@ -1,4 +1,4 @@
-# AGENTS.md — 定制 PS 长程项目
+# AGENTS.md — 定制 PS 长程项目（pm/，勿与上游根目录 AGENTS.md 混淆）
 
 ## §0 主人原话（逐字锚，一字不改）
 
@@ -6,9 +6,16 @@
 
 ## 关键路径
 
-- 基座源码（已克隆）：`ps-clone/compo/`（MIT，v0.8.1，上游 github.com/zwl467135974/compo）
-- 调研报告：`ps-clone/research/01-调研报告-方案.md`
-- TODO 台账：`ps-clone/TODO.md`
+- **项目家目录：`F:\APP\compo\`（即本目录，git 仓库本体）**
+- 基座源码：仓库根目录（上游 github.com/zwl467135974/compo，MIT，v0.8.1）
+- 调研报告：`pm/research/`
+- TODO 台账：`pm/TODO.md`
+
+## 远程与分支
+
+- `origin` → 主人的 fork（github.com/my44n2wk94-cmd/compo），可推送
+- `upstream` → 原作者库（zwl467135974/compo），只读
+- `main` 跟上游；**主人的全部定制只走 `custom` 分支**；上游修复 cherry-pick 进 main 后 rebase/merge 进 custom
 
 ## 项目纪律
 
