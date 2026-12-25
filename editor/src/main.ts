@@ -43,7 +43,7 @@ import { wireShortcuts, isTypingTarget, type ShortcutActions } from './shortcuts
 import { typedPercent, type DigitBuffer } from './opacity-digits.js';
 import { PenInput, afterThePress, penEraserEnd, penPressure, watchPenInput } from './pen-input.js';
 import { BOX_RING } from './transform-geometry.js';
-import { Keymap } from './keymap.js';
+import { Keymap, keyComboFromEvent } from './keymap.js';
 import { TextTool } from './text-tool.js';
 import { CloneTools } from './clone.js';
 import { ReplaceTool } from './replace.js';
@@ -491,6 +491,12 @@ let selfSaveInFlight = false;
  *  write is still waiting for the owner (nothing was saved); true when disk
  *  and document are one — what a snapshot needs before it is taken. */
 async function saveAndSync(silent = false): Promise<boolean> {
+  if (!doc.dir || !doc.manifest) return false;
+  if (openingProject || selfSaveInFlight || externalBusy || paint?.strokeActive || tools?.dragActive || textTool?.active) {
+    if (!silent) showToast('请等当前操作完成后再保存');
+    return false;
+  }
+  const dir = doc.dir;
   selfSaveGuardUntil = Date.now() + 4000;
   selfSaveInFlight = true;
   try {
@@ -501,21 +507,31 @@ async function saveAndSync(silent = false): Promise<boolean> {
     // since our last sync, another hand wrote it — merge that write first,
     // per layer, and save the result. Saving here as-is would silently
     // destroy it.
-    if (doc.dir) {
-      const st = await backend.statManifest(doc.dir).catch(() => null);
-      if (st && lastKnownStat && (st.mtimeMs !== lastKnownStat.mtimeMs || st.size !== lastKnownStat.size)) {
-        selfSaveGuardUntil = 0; // watcher may ask on its next poll
-        const settled = await syncExternal();
-        if (!settled) {
-          showToast('检测到外部修改，等你确认后再保存');
-          return false;
-        }
-        // a merge can leave the document equal to the disk
-        if (!doc.dirty) return true;
+    if (doc.dir !== dir) return false;
+    const st = await backend.statManifest(dir);
+    if (doc.dir !== dir) return false;
+    if (!st || !lastKnownStat) throw new Error('无法确认原工程状态，已停止保存');
+    if (st.mtimeMs !== lastKnownStat.mtimeMs || st.size !== lastKnownStat.size) {
+      selfSaveGuardUntil = 0;
+      if (!(await syncExternal()) || doc.dir !== dir) {
+        showToast('外部修改尚未解决，已停止保存');
+        return false;
       }
+      if (!doc.dirty) return true;
     }
     await doc.save();
-    if (doc.dir) lastKnownStat = await backend.statManifest(doc.dir).catch(() => null);
+    if (doc.dir !== dir) return false;
+    const stat = await backend.statManifest(dir).catch(() => null);
+    if (doc.dir !== dir) return false;
+    if (!stat) {
+      doc.dirty = true;
+      throw new Error('写入后无法确认工程状态，已保留当前文档');
+    }
+    lastKnownStat = stat;
+    if (doc.dirty) {
+      if (!silent) showToast('保存期间又有修改，请再次保存');
+      return false;
+    }
     if (!silent) showToast('已保存');
     return true;
   } finally {
@@ -588,7 +604,26 @@ function hideToast(): void {
   }
 }
 
-async function openProject(dir: string): Promise<void> {
+let openingProject = false;
+
+async function openProject(dir: string, discard = false): Promise<void> {
+  if (openingProject || selfSaveInFlight || externalBusy) throw new Error('正在切换或保存工程，请稍后重试');
+  const source = doc.dir, revision = doc.revision;
+  openingProject = true;
+  try {
+    await loadProject(dir, () => {
+      // Reading the destination can take seconds. Never lose an intervening edit.
+      if (source !== doc.dir || revision !== doc.revision || (!discard && doc.dirty) ||
+          doc.pendingAssetWrites || paint?.strokeActive || tools?.dragActive || textTool?.active) {
+        throw new Error('当前工程有新的操作，已停止切换');
+      }
+    });
+  } finally {
+    openingProject = false;
+  }
+}
+
+async function loadProject(dir: string, beforeLoad: () => void): Promise<void> {
   const data = await backend.readProject(dir).catch((e: unknown) => {
     const s = e instanceof Error ? e.message : String(e);
     // the raw Rust error ("…manifest.json: 系统找不到指定的文件") reads like
@@ -598,15 +633,20 @@ async function openProject(dir: string): Promise<void> {
     }
     throw e;
   });
+  const manifest = data.manifest as Manifest;
+  if (!manifest?.canvas || !Array.isArray(manifest.layers)) throw new Error('目标工程的画布或图层清单无效');
+  const stat = await backend.statManifest(dir);
+  if (!stat) throw new Error('无法确认目标工程状态，已停止打开');
+  beforeLoad();
   await doc.load(data);
-  const canvas = (data.manifest as { canvas: { width: number; height: number } }).canvas;
+  const canvas = manifest.canvas;
   selection.resize(canvas.width, canvas.height);
   viewport.resetRotation();
   // saved guides reappear (they were written on every edit but never read
   // back — half of audit ✗31's destructive editing story)
   const savedGuides = (data.manifest as { guides?: Array<{ axis: 'horizontal' | 'vertical'; position: number }> }).guides;
   rulers.guides = (savedGuides ?? []).map((g) => ({ axis: g.axis, position: g.position }));
-  lastKnownStat = await backend.statManifest(dir).catch(() => null);
+  lastKnownStat = stat;
   viewport.fit();
   renderChrome();
   $('start-overlay').hidden = true;
@@ -642,9 +682,10 @@ function startAutosave(): void {
 let externalAsking = false;
 let externalBusy = false;
 async function checkExternal(): Promise<void> {
-  if (!doc.dir || externalAsking || externalBusy) return;
-  const stat = await backend.statManifest(doc.dir).catch(() => null);
-  if (!stat) return;
+  if (!doc.dir || openingProject || externalAsking || externalBusy || selfSaveInFlight) return;
+  const dir = doc.dir;
+  const stat = await backend.statManifest(dir).catch(() => null);
+  if (!stat || openingProject || doc.dir !== dir || selfSaveInFlight) return;
   if (!lastKnownStat) {
     lastKnownStat = stat;
     return;
@@ -676,7 +717,7 @@ async function syncExternal(): Promise<boolean> {
   try {
     const theirs = (await backend.readManifest(doc.dir).catch(() => null)) as Manifest | null;
     const stat = await backend.statProject(doc.dir).catch(() => null);
-    if (!theirs || !stat?.manifest) return true; // unreadable: nothing to merge, and not ours to fix
+    if (!theirs || !stat?.manifest) return false; // an unreadable external write is not a resolved merge
     const r = await doc.adoptExternal(theirs, stat);
     if (!r.conflicts.length) {
       lastKnownStat = stat.manifest;
@@ -686,27 +727,29 @@ async function syncExternal(): Promise<boolean> {
     }
     if (externalAsking) return false;
     externalAsking = true;
-    let answers: Record<string, Side> | null;
+    let answers: Record<string, Side> | null | undefined;
     try {
       answers = await openReconcileDialog(r);
     } finally {
       externalAsking = false;
     }
-    lastKnownStat = stat.manifest;
+    if (answers === undefined) return false; // Escape: leave the conflict unresolved
     if (answers === null) {
-      // the owner's version wins: nothing is adopted, the next save is theirs
+      // Only an explicit “全部保留我的” authorizes replacing this version.
+      lastKnownStat = stat.manifest;
       doc.dirty = true;
       showToast('已忽略外部修改——下次保存以你的版本为准');
       return true;
     }
     const merged = await doc.adoptExternal(theirs, stat, answers);
+    lastKnownStat = stat.manifest;
     afterExternalSync();
     const kept = merged.conflicts.filter((c) => answers![c.key] !== 'theirs').length;
     showToast(kept ? `已合并外部的修改，${kept} 处保留了你的设置（可撤销）` : `已合并外部的 ${merged.applied.length} 处修改（可撤销）`);
     return true;
   } catch (e) {
     showError(`合并外部修改失败：${e instanceof Error ? e.message : String(e)}`);
-    return true; // re-baselined by the caller's next successful poll
+    return false; // a failed merge is not permission to overwrite the file
   } finally {
     externalBusy = false;
   }
@@ -715,8 +758,8 @@ async function syncExternal(): Promise<boolean> {
 /** The owner's half of a merge the manifest could not finish: what will be
  *  adopted, and each conflict with both hands. Resolves with the answers, or
  *  null when the owner keeps their own version of everything (nothing is
- *  adopted — the next save is theirs). */
-function openReconcileDialog(r: ReconcileResult): Promise<Record<string, Side> | null> {
+ *  adopted — the next save is theirs). Escape cancels without a decision. */
+function openReconcileDialog(r: ReconcileResult): Promise<Record<string, Side> | null | undefined> {
   return new Promise((resolve) => {
     const wrap = document.createElement('div');
     wrap.className = 'dialog-wrap';
@@ -766,7 +809,7 @@ function openReconcileDialog(r: ReconcileResult): Promise<Record<string, Side> |
       list.append(row);
     }
     for (const key of Object.keys(pick)) paint(key);
-    const done = (v: Record<string, Side> | null): void => {
+    const done = (v: Record<string, Side> | null | undefined): void => {
       wrap.remove();
       window.removeEventListener('keydown', onKey, true);
       resolve(v);
@@ -780,7 +823,7 @@ function openReconcileDialog(r: ReconcileResult): Promise<Record<string, Side> |
     const onKey = (e: KeyboardEvent): void => {
       e.stopPropagation();
       if (e.key === 'Enter') done({ ...pick });
-      else if (e.key === 'Escape') done(null);
+      else if (e.key === 'Escape') done(undefined);
     };
     window.addEventListener('keydown', onKey, true);
     wrap.append(box);
@@ -1784,43 +1827,40 @@ function reviewDeps(): ReviewDeps {
 function wireActions(): ShortcutActions {
   return {
     open: async () => {
-      const dir = await backend.pickProject();
-      if (dir) await openProject(dir).catch(showError);
+      try {
+        const dir = await backend.pickProject();
+        if (dir) await switchTab(dir);
+      } catch (e) { showError(e); }
     },
-    save: () => saveAndSync().catch(showError) as Promise<void>,
+    save: async () => {
+      try { await saveAndSync(); } catch (e) { showError(e); }
+    },
     saveAs: async () => {
-      if (!doc.manifest) return;
-      const dst = await backend.pickSaveDir();
-      if (!dst) {
-        // dev/browser backend has no directory picker — say so instead of
-        // silently doing nothing
-        status.tool.textContent = '此环境不支持另存为（桌面版可用）';
-        return;
-      }
-      // flush first: the copy must reflect the saved state, and the disk
-      // fallback below reads the project directory
-      if (doc.dirty) await saveAndSync().catch(showError);
-      const files: Record<string, string> = {};
-      const missing: string[] = [];
-      for (const layer of doc.layers) {
-        for (const rel of [layer.kind === 'image' ? layer.imageFile : null, layer.mask?.file ?? null]) {
-          if (!rel || files[rel] !== undefined) continue;
-          const url = doc.dataUrls.get(rel);
-          if (url) files[rel] = url;
-          else missing.push(rel); // big imports keep no data URLs — pixels live on disk
+      if (!doc.manifest || !doc.dir) return;
+      const source = doc.dir;
+      try {
+        const dst = await backend.pickSaveDir();
+        if (!dst || doc.dir !== source) return; // cancel before flushing source edits
+        if (dst === source || await backend.statManifest(dst)) {
+          showToast('请选择未包含工程的其他文件夹');
+          return;
         }
-      }
-      if (missing.length && doc.dir) {
-        const onDisk = await backend.readProject(doc.dir).catch(() => null);
-        if (onDisk) for (const rel of missing) if (onDisk.files[rel]) files[rel] = onDisk.files[rel];
-      }
-      await backend.saveProjectAs(dst, JSON.stringify(doc.manifest, null, 2) + '\n', files);
-      await openProject(dst);
+        if (doc.dir !== source || !(await readyToLeave()) || doc.dir !== source) return;
+        if (!(await doc.copySavedProject(dst))) {
+          showToast('复制期间工程已变化，保留当前文档，请重新另存为');
+          return;
+        }
+        if (activeTabDir) stashTabSession(activeTabDir);
+        await openProject(dst);
+      } catch (e) { showError(e); }
     },
     undo: () => { if (paint?.quickMaskUndo()) { return; } doc.undo(); renderChrome(); },
     redo: () => { doc.redo(); renderChrome(); },
     duplicate: () => {
-      void doc.duplicateLayers(workedLayerIds()).catch(showError);
+      const activeSelection = selection?.active && selection.mask
+        ? { mask: new Uint8Array(selection.mask), width: selection.width, height: selection.height }
+        : undefined;
+      void doc.duplicateLayers(workedLayerIds(), undefined, undefined, activeSelection).then(renderChrome).catch(showError);
     },
     deleteLayer: () => deleteLayers(workedLayerIds()),
     enterTransform: () => {
@@ -1952,8 +1992,8 @@ function wireActions(): ShortcutActions {
     invertSelection: () => { selection?.invert(); renderChrome(); },
     featherSelection: () => { selection?.feather(paintState.featherRadius); renderChrome(); },
     addEmptyLayer: () => void doc.addEmptyLayer().catch(showError),
-    flipCanvasH: () => doc.flipCanvas('x'),
-    flipCanvasV: () => doc.flipCanvas('y'),
+    flipCanvasH: () => doc.flipCanvas('x').catch(showError),
+    flipCanvasV: () => doc.flipCanvas('y').catch(showError),
     mergeDown: () => void doc.mergeDown().catch(showError),
     invertMask: () => void doc.invertMask().catch(showError),
     copyMerged: async () => {
@@ -2171,6 +2211,17 @@ function deleteLayers(ids: string[]): void {
   }
 }
 
+/** Panel and keyboard share the same clip base rules and undo step. */
+function toggleActiveClip(): void {
+  const active = doc.activeLayer();
+  if (!active || !doc.manifest || active.isGroup ||
+      (active.kind !== 'image' && active.kind !== 'adjustment' && active.kind !== 'solid')) return;
+  const before = doc.snapshot();
+  toggleClip(doc.manifest.layers, active.id);
+  if (doc.snapshot() === before) doc.onStatusHint?.('下方没有可以剪贴到的图层');
+  else doc.pushManifestHistory(before, '切换剪贴蒙版');
+}
+
 /** Group the active layer (with any children) under a new group marker. */
 function groupSelectedLayers(): void {
   const active = doc.activeLayer();
@@ -2266,7 +2317,7 @@ function renderWelcome(): void {
     // paths — and headless-session scratch litter — have no place here)
     b.textContent = dir.split(/[\\/]/).pop() ?? dir;
     b.title = dir;
-    b.addEventListener('click', () => void openProject(dir).catch(showError));
+    b.addEventListener('click', () => void switchTab(dir));
     host.append(b);
   }
 }
@@ -2327,14 +2378,35 @@ function askSaveDiscardCancel(): Promise<'save' | 'discard' | 'cancel'> {
   });
 }
 
+/** A refused or incomplete save is never permission to discard this tab. */
+async function readyToLeave(discard = false): Promise<boolean> {
+  const source = doc.dir, revision = doc.revision;
+  const busy = () => openingProject || selfSaveInFlight || externalBusy || paint?.strokeActive ||
+    tools?.dragActive || tools?.transforming || textTool?.active;
+  if (busy()) {
+    showToast('请等当前操作完成后再试');
+    return false;
+  }
+  try {
+    if (doc.pendingAssetWrites) await doc.pendingAssetWrites;
+    if (source !== doc.dir || busy()) return false;
+    if (discard) return revision === doc.revision;
+    if (doc.dirty && !(await saveAndSync())) return false;
+    return source === doc.dir && !doc.dirty && !busy();
+  } catch (e) {
+    showError(e);
+    return false;
+  }
+}
+
 async function switchTab(dir: string): Promise<void> {
-  if (dir === activeTabDir) return;
-  if (doc.dirty) await saveAndSync().catch(showError);
-  // stash this tab's session (undo/redo + view + selection — ✗54)
-  if (activeTabDir) stashTabSession(activeTabDir);
-  activeTabDir = dir;
-  await openProject(dir).catch(showError);
-  restoreTabSession(dir);
+  const source = activeTabDir;
+  if (dir === source || !(await readyToLeave()) || source !== activeTabDir) return;
+  if (source) stashTabSession(source);
+  try {
+    await openProject(dir);
+    restoreTabSession(dir);
+  } catch (e) { showError(e); }
 }
 
 /** Per-tab session state (✗54): undo stacks, zoom/pan/rotation, selection,
@@ -2486,27 +2558,32 @@ async function tabStateDiff(dirA: string, dirB: string): Promise<{ pass: boolean
   return { pass: diffs.length === 0, diffs };
 }
 
-async function closeTab(dir: string): Promise<void> {  const i = openTabs.findIndex((t) => t.dir === dir);
-  if (i < 0) return;
-  if (doc.dirty && dir === activeTabDir) {
-    const choice = await askSaveDiscardCancel();
-    if (choice === 'cancel') return;
-    if (choice === 'save') await saveAndSync().catch(showError);
-    // discard: the in-memory edits die with the switch below (disk is truth)
-    doc.dirty = false;
-  }
-  openTabs.splice(i, 1);
+async function closeTab(dir: string): Promise<void> {
+  if (openingProject || !openTabs.some((tab) => tab.dir === dir)) return;
   if (dir === activeTabDir) {
-    const next = openTabs[i] ?? openTabs[i - 1];
+    const revision = doc.revision;
+    const choice = doc.dirty ? await askSaveDiscardCancel() : 'save';
+    if (choice === 'cancel' || dir !== activeTabDir || revision !== doc.revision) return;
+    const discard = choice === 'discard';
+    if (!(await readyToLeave(discard)) || dir !== activeTabDir) return;
+    const i = openTabs.findIndex((tab) => tab.dir === dir);
+    if (i < 0) return;
+    const next = openTabs[i + 1] ?? openTabs[i - 1];
     if (next) {
-      activeTabDir = next.dir;
-      await openProject(next.dir).catch(showError);
+      // Keep the original tab and its edits until its neighbour actually opens.
+      try { await openProject(next.dir, discard); } catch (e) { showError(e); return; }
       restoreTabSession(next.dir);
     } else {
+      doc.dirty = false;
+      doc.dir = null;
+      doc.manifest = null;
+      lastKnownStat = null;
       activeTabDir = null;
       showWelcome();
     }
+    if (discard && journalRead(localStorage, dir)) journalClear(localStorage);
   }
+  openTabs = openTabs.filter((tab) => tab.dir !== dir);
   tabSessions.delete(dir);
   try { localStorage.setItem('compo.tabs', JSON.stringify({ tabs: openTabs.map((t) => t.dir), active: activeTabDir })); } catch { /* best-effort */ }
   renderTabs();
@@ -2613,13 +2690,9 @@ function openKeymapDialog(): void {
       render();
       return;
     }
-    const parts: string[] = [];
-    if (e.ctrlKey || e.metaKey) parts.push('ctrl');
-    if (e.shiftKey) parts.push('shift');
-    const k = e.key.toLowerCase();
-    if (k !== 'shift' && k !== 'control' && k !== 'meta' && k !== 'alt') parts.push(k);
-    if (parts.length) {
-      keymap.rebind(listening, parts.join('+'));
+    const combo = keyComboFromEvent(e);
+    if (combo) {
+      keymap.rebind(listening, combo);
       listening = null;
       render();
     }
@@ -2757,8 +2830,7 @@ function promptImageSize(): void {
     const w = Math.max(1, Math.min(30000, Number(wIn.value) || W0));
     const h = Math.max(1, Math.min(30000, Number(hIn.value) || H0));
     wrap.remove();
-    void doc.resizeImage(w, h).catch(showError);
-    renderChrome();
+    void doc.resizeImage(w, h).then(renderChrome).catch(showError);
   });
 }
 
@@ -3668,8 +3740,10 @@ async function openImagesAsProject(): Promise<void> {
     let dst: string | null = await backend.defaultProjectsDir().catch(() => null);
     if (dst) dst = `${dst.replace(/[\\/]$/, '')}/untitled-${Date.now()}`;
     else dst = `scratch/untitled-${Date.now()}`;
+    if (doc.manifest || !(await readyToLeave())) return;
     await backend.saveProjectAs(dst, JSON.stringify(manifest, null, 2), {});
-    await openProject(dst).catch(showError);
+    await switchTab(dst);
+    if (doc.dir !== dst) return;
   }
   for (const file of files) await importPicked(file).catch(showError);
   // every import cancelled/failed — don't strand the user in an empty
@@ -4056,15 +4130,18 @@ async function openExportDialog(): Promise<void> {
       // layered delivery: the engine's PSD writer over the live session
       // assets (same path the CLI's export-psd uses)
       void (async () => {
-        const { exportPsd } = await import('../../src/psd-write.js');
-        const { bytes, report } = exportPsd(doc.manifest!, doc.assets, {
+        const manifest = doc.manifest;
+        if (!manifest) return;
+        const [{ exportPsd }, assets] = await Promise.all([import('../../src/psd-write.js'), doc.psdAssets()]);
+        if (doc.manifest !== manifest) throw new Error('当前工程已变化，请重新导出');
+        const { bytes, report } = exportPsd(manifest, assets, {
           createCanvas: (w: number, h: number) => Object.assign(document.createElement('canvas'), { width: w, height: h }),
         } as never);
         let bin = '';
         for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-        const name = (doc.dir?.split(/[\/]/).pop() ?? 'export') + '.psd';
-        void backend.exportFile(name, `data:image/vnd.adobe.photoshop;base64,${btoa(bin)}`);
-        showToast(`已导出 PSD（${report.layersWritten} 层）`);
+        const name = (doc.dir?.split(/[\\/]/).pop() ?? 'export') + '.psd';
+        showToast(`已生成 PSD（${report.layersWritten} 层），请选择保存位置`);
+        await backend.exportFile(name, `data:image/vnd.adobe.photoshop;base64,${btoa(bin)}`);
       })().catch(showError);
       wrap.remove();
       return;
@@ -4405,8 +4482,15 @@ function openNewDocDialog(): void {
       bg: bgSel,
     });
     const manifest = { format: 'compo-project', version: 5, canvas: { width: W, height: H }, layers: [] as unknown[] };
-    let dst: string | null = await backend.pickSaveDir();
+    const source = doc.dir;
+    let dst = await backend.pickSaveDir();
+    if (!dst && '__TAURI__' in window) return; // native picker cancelled
     if (!dst) dst = `scratch/untitled-${Date.now()}`;
+    if (dst === source || await backend.statManifest(dst)) {
+      showToast('请选择未包含工程的其他文件夹');
+      return;
+    }
+    if (source !== doc.dir || !(await readyToLeave())) return;
     const files: Record<string, string> = {};
     // PS never leaves a new document layerless: white gets a 背景, even
     // transparent gets 图层 1 (an empty canvas panel reads as "nothing works")
@@ -4423,8 +4507,8 @@ function openNewDocDialog(): void {
     });
     await backend.saveProjectAs(dst, JSON.stringify(manifest, null, 2), files);
     wrap.remove();
-    await openProject(dst).catch(showError);
-  })());
+    if (source === doc.dir) await switchTab(dst);
+  })().catch(showError));
 }
 
 /** Lens profile library — the bundled lensfun calibration (1250+ lenses):
@@ -5327,7 +5411,7 @@ function buildMenuBar(): void {
     const recents = getRecents().filter((d) => !d.split(/[\\/]/).includes('scratch')).slice(0, 5);
     const recentItems: Entry[] = recents.length
       ? [['sep', undefined], ...recents.map((d): Entry => [
-        `打开最近 — ${d.split(/[\\/]/).pop() ?? d}`, () => void openProject(d).catch(showError), undefined,
+        `打开最近 — ${d.split(/[\\/]/).pop() ?? d}`, () => void switchTab(d), undefined,
       ])]
       : [];
     return [
@@ -6299,7 +6383,7 @@ function paletteCommands(): PaletteCommand[] {
     ...liveMaskCommands(),
     ...getRecents().map((dir) => ({
       label: `打开最近：${dir.split(/[\\/]/).pop() ?? dir}`,
-      run: () => void openProject(dir).catch(showError),
+      run: () => void switchTab(dir),
     })),
   ];
 }
@@ -6432,18 +6516,7 @@ async function boot(): Promise<void> {
       groupLayers: () => groupSelectedLayers(),
       ungroupLayer: () => ungroupSelectedLayer(),
       mergeDown: () => wireActionsCache!.mergeDown(),
-      toggleClip: () => {
-        const active = doc.activeLayer();
-        // adjustments clip just like image layers (PS: 调整层剪贴到下层是
-        // 标准的局部调色工作流) — only groups are excluded
-        if (!active || !doc.manifest || active.isGroup || (active.kind !== 'image' && active.kind !== 'adjustment' && active.kind !== 'solid')) return;
-        // Photoshop's Option-click: clipped to the sibling directly below — that
-        // layer, or the base it is clipped to (src/clip-stack.ts)
-        const before = doc.snapshot();
-        toggleClip(doc.manifest.layers, active.id);
-        if (doc.snapshot() === before) doc.onStatusHint?.('下方没有可以剪贴到的图层');
-        else doc.pushManifestHistory(before, '切换剪贴蒙版');
-      },
+      toggleClip: toggleActiveClip,
       openEffects: () => {
         const active = doc.activeLayer();
         if (active && (active.kind === 'image' || active.kind === 'solid') && !active.isGroup) {
@@ -7210,13 +7283,16 @@ async function boot(): Promise<void> {
   wireShortcuts(doc, viewport, tools, actions, pathSelectTool, () => renderChrome());
   // remappable bindings (设置 > 快捷键) take priority over the defaults
   window.addEventListener('keydown', (e) => {
-    if (isTypingTarget(e)) return;
+    if (openingProject || e.defaultPrevented || e.isComposing || isTypingTarget(e) || document.querySelector('.dialog-wrap')) return;
     const id = keymap.match(e);
     if (!id) return;
     const a = wireActionsCache!;
     const consumed = (() => {
       switch (id) {
-        case 'open': return (e.preventDefault(), true);
+        case 'open': return (void a.open(), true);
+        case 'help': return (openHelp(), true);
+        case 'toggleClip': return (toggleActiveClip(), true);
+        case 'toolRotateView': return (a.setPixelTool('rotate-view'), true);
         case 'toolMove': return (actionsRef!.setMoveTool(), true);
         case 'toolBrush': return (actionsRef!.setPixelTool('brush'), true);
         case 'toolEraser': return (actionsRef!.setPixelTool('eraser'), true);
@@ -7328,11 +7404,11 @@ async function boot(): Promise<void> {
         default: return false;
       }
     })();
-    void consumed;
+    if (consumed) e.preventDefault();
   });
   window.addEventListener('keydown', (e) => {
-    if (isTypingTargetEvent(e)) return;
-    if (e.key === 'Tab' && !e.ctrlKey && !e.altKey) {
+    if (openingProject || e.defaultPrevented || e.isComposing || isTypingTargetEvent(e) || document.querySelector('.dialog-wrap')) return;
+    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       // PS: Tab hides all chrome, Shift+Tab only the right panels
       e.preventDefault();
       const app = document.getElementById('app')!;

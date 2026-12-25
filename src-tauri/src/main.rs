@@ -186,15 +186,19 @@ async fn export_file(app: AppHandle, name: String, data_url: String) -> Result<(
 }
 
 fn export_file_impl(app: AppHandle, name: String, data_url: String) -> Result<(), String> {
-    let Some(path) = app
-        .dialog()
-        .file()
-        .set_file_name(&name)
-        .blocking_pick_file()
-        .and_then(|p| p.as_path().map(|p| p.to_path_buf()))
-    else {
+    let mut dialog = app.dialog().file().set_file_name(&name);
+    if let Some(ext) = Path::new(&name).extension().and_then(|s| s.to_str()) {
+        dialog = dialog.add_filter(ext.to_ascii_uppercase(), &[ext]);
+    }
+    // 导出允许新建文件，不能用只选择已有文件的打开窗口。
+    let Some(target) = dialog.blocking_save_file() else {
         return Ok(()); // canceled
     };
+    let path = target.as_path().ok_or("导出目标不是本地文件路径")?;
+    write_export(path, &data_url)
+}
+
+fn write_export(path: &Path, data_url: &str) -> Result<(), String> {
     let Some((_, b64)) = data_url.split_once(',') else {
         return Err("not a data URL".to_string());
     };
@@ -566,7 +570,11 @@ fn save_project_as(dst: String, json: String, files: HashMap<String, String>) ->
             return Err(format!("{rel}: not a data URL"));
         };
         let bytes = BASE64.decode(b64).map_err(|e| e.to_string())?;
-        fs::write(safe_join(&root, rel)?, bytes).map_err(|e| e.to_string())?;
+        let dest = safe_join(&root, rel)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(dest, bytes).map_err(|e| e.to_string())?;
     }
     let tmp = root.join("manifest.json.tmp");
     fs::write(&tmp, json).map_err(|e| e.to_string())?;
@@ -1021,6 +1029,50 @@ mod file_commands {
 
     fn text(p: &Path) -> String {
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn export_creates_new_png_at_unicode_path() {
+        let root = temp_project();
+        let target = root.join("画笔导出.png");
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+        assert!(!target.exists());
+        write_export(&target, &format!("data:image/png;base64,{}", BASE64.encode(&png))).unwrap();
+        assert_eq!(fs::read(target).unwrap(), png);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_export_does_not_truncate_existing_file() {
+        let root = temp_project();
+        let target = root.join("images/a.png");
+        for invalid in ["bad-url", "data:image/png;base64,%%invalid%%"] {
+            assert!(write_export(&target, invalid).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"a");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_as_creates_nested_assets_and_can_be_reopened() {
+        let source = temp_project();
+        let dest = source.join("saved-copy");
+        let manifest = r#"{"version":1,"layers":[]}"#;
+        let mut files = HashMap::new();
+        files.insert("images/nested/brush.png".to_string(),
+            format!("data:image/png;base64,{}", BASE64.encode(b"saved-pixels")));
+        save_project_as(text(&dest), manifest.into(), files).unwrap();
+        assert_eq!(fs::read(dest.join("images/nested/brush.png")).unwrap(), b"saved-pixels");
+        assert_eq!(fs::read_to_string(dest.join("manifest.json")).unwrap(), manifest);
+        assert_eq!(list_project_dir(text(&dest), "images/nested".into()).unwrap(), vec!["brush.png"]);
+        assert!(!dest.join("manifest.json.tmp").exists());
+        fs::remove_dir_all(source).unwrap();
     }
 
     #[test]

@@ -285,12 +285,5 @@ export function openHelp(id?: string): void {
   searchEl?.focus();
 }
 
-window.addEventListener('keydown', (e) => {
-  if (e.key === 'F1') {
-    e.preventDefault();
-    openHelp();
-  }
-});
-
 const deepLink = new URLSearchParams(location.search).get('help');
 if (deepLink) setTimeout(() => openHelp(deepLink), 0);

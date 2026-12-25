@@ -168,7 +168,9 @@ function devApi(): Plugin {
             if (req.url === '/save-as') {
               mkdirSync(resolve(repo, body.dst, 'images'), { recursive: true });
               for (const [rel, dataUrl] of Object.entries(body.files as Record<string, string>)) {
-                writeFileSync(resolve(repo, body.dst, rel), Buffer.from(dataUrl.split(',')[1], 'base64'));
+                const dest = insideProject(body.dst, rel, false);
+                mkdirSync(dirname(dest), { recursive: true });
+                writeFileSync(dest, Buffer.from(dataUrl.split(',')[1], 'base64'));
               }
               const abs = resolve(repo, body.dst, 'manifest.json');
               writeFileSync(abs, body.json, 'utf8');

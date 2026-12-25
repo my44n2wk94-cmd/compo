@@ -9,7 +9,34 @@ import { TreeRenderer, type ComposePlatform, type DrawableImage, type RenderRect
 import { composeDeep, type DeepAsset } from '../../src/deepcompose.js';
 import { ditherQuantize, takePainted } from '../../src/deepcore.js';
 import { TILE, type RasterStore } from '../../src/paint/tiles.js';
-import type { Manifest } from '../../src/types.js';
+import type { Layer, Manifest } from '../../src/types.js';
+
+type MaskPlacement = NonNullable<NonNullable<Layer['mask']>['maskPlacement']>;
+
+/** Extract the mask's local bitmap from its document-space paint canvas. */
+export function paintedMaskAsset(canvas: HTMLCanvasElement, placement?: MaskPlacement, base?: DrawableImage): HTMLCanvasElement {
+  if (!placement) return canvas;
+  const { x, y, width, height } = placement;
+  const local = document.createElement('canvas');
+  local.width = Math.max(1, Math.round(width));
+  local.height = Math.max(1, Math.round(height));
+  const ctx = local.getContext('2d')!;
+  ctx.imageSmoothingEnabled = local.width !== width || local.height !== height || !Number.isInteger(x) || !Number.isInteger(y);
+  ctx.imageSmoothingQuality = 'high';
+  const left = Math.max(x, 0), top = Math.max(y, 0);
+  const right = Math.min(x + width, canvas.width), bottom = Math.min(y + height, canvas.height);
+  if (base && (left !== x || top !== y || right !== x + width || bottom !== y + height)) {
+    // The document-space store has no samples outside the canvas; keep those
+    // source pixels so that moving or expanding later can reveal them again.
+    ctx.drawImage(base as CanvasImageSource, 0, 0, local.width, local.height);
+    if (left < right && top < bottom) {
+      ctx.clearRect((left - x) * local.width / width, (top - y) * local.height / height,
+        (right - left) * local.width / width, (bottom - top) * local.height / height);
+    }
+  }
+  if (left < right && top < bottom) ctx.drawImage(canvas, x, y, width, height, 0, 0, local.width, local.height);
+  return local;
+}
 
 export interface PaintedLayer {
   store: RasterStore; // merged base pixels (after commit)
@@ -18,10 +45,14 @@ export interface PaintedLayer {
   /** doc-size canvas assembled from tiles */
   canvas: HTMLCanvasElement;
   dirtyTiles: Set<string>;
+  /** Document-space frame used when an independent mask's paint store was opened. */
+  maskPaintPlacement?: MaskPlacement;
 }
 
 /** Map view where painted layers resolve to their live pixel (or mask) canvas. */
 class PaintedAssetView extends Map<string, DrawableImage> {
+  private readonly localMasks = new Map<string, HTMLCanvasElement>();
+
   constructor(
     base: Map<string, DrawableImage>,
     private readonly resolve: () => Map<string, string>, // imageFile/maskFile -> layerId
@@ -38,6 +69,14 @@ class PaintedAssetView extends Map<string, DrawableImage> {
       const p = this.isMaskFile(key)
         ? this.maskLayers().get(layerId)
         : this.painted().get(layerId);
+      if (p?.maskPaintPlacement) {
+        let local = this.localMasks.get(key);
+        if (!local) {
+          local = paintedMaskAsset(p.canvas, p.maskPaintPlacement, super.get(key));
+          this.localMasks.set(key, local);
+        }
+        return local;
+      }
       if (p) return p.canvas;
     }
     return super.get(key);

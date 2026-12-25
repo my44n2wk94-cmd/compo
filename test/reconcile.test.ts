@@ -247,22 +247,22 @@ await test('applyOps: a save that lands under a running batch is not dropped', a
       { id: 'fx', kind: 'adjustment', adjustment: { type: 'exposure', exposure: 0 } },
     ]);
     writeFileSync(join(dir, 'manifest.json'), JSON.stringify(first));
-    // the owner's save while the batch is busy: the first op decodes a RAW
-    // file through wasm, which takes far longer than this
+    // Write after the first pass has read the manifest, before its next op.
+    // A wall-clock timeout can miss the entire batch on a fast or busy host.
     const saved = clone(first);
     layer(saved, 'bg').opacity = 0.5;
-    let savedAt = 0;
-    const timer = setTimeout(() => {
-      savedAt = Date.now();
-      writeFileSync(join(dir, 'manifest.json'), JSON.stringify(saved));
-    }, 30);
-    await applyOps(dir, [
+    const ops: Op[] = [
       { op: 'importImage', as: 'cam', source: resolve(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'lossy.dng') },
       { op: 'updateLayer', id: 'fx', patch: { name: 'renamed' } },
-    ]);
-    clearTimeout(timer);
-    const after = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as Manifest;
-    assert(savedAt > 0, 'the save really landed inside the batch');
+    ];
+    const batch = applyOps(dir, ops);
+    // applyOps synchronously reads the base and runs until await applyOne().
+    const path = join(dir, 'manifest.json');
+    assert(readFileSync(path, 'utf8') === JSON.stringify(first), 'the batch has not committed yet');
+    writeFileSync(path, JSON.stringify(saved));
+    assert(readFileSync(path, 'utf8') === JSON.stringify(saved), 'the save really landed inside the batch');
+    await batch;
+    const after = JSON.parse(readFileSync(path, 'utf8')) as Manifest;
     assert(layer(after, 'bg').opacity === 0.5, 'the owner\'s save survived the batch');
     assert(layer(after, 'fx').name === 'renamed', 'and the batch landed on top of it');
   } finally {

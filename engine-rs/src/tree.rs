@@ -116,22 +116,33 @@ pub struct Unit {
 /// flattenWithDeps — the layer's own pixels, then PS "Fill Opacity", then
 /// the clip chain and live mask. `chain` guards clip cycles.
 fn flatten_unit(layer: &Layer, ctx: &TreeCtx, chain: &mut Vec<String>) -> Option<Unit> {
-    flatten_unit_inner(layer, ctx, chain)
+    flatten_unit_inner(layer, ctx, chain, None)
 }
 
-/// The export-psd surface: the layer's flattened unit with the under-effects
-/// pre-blended over the body (compose.ts flattenedUnit's `full`).
-pub fn flatten_layer_full(layer: &Layer, ctx: &TreeCtx, chain: &mut Vec<String>) -> Option<Unit> {
-    flatten_unit_inner(layer, ctx, chain).map(|u| Unit { x0: u.x0, y0: u.y0, bw: u.bw, bh: u.bh, body: unit_full(&u), under: Vec::new() })
+/// Raster mask in document coordinates, before the image is clipped or padded.
+pub struct MaskPlane {
+    pub x: i64,
+    pub y: i64,
+    pub width: usize,
+    pub luma: Vec<u8>,
 }
 
-fn flatten_unit_inner(layer: &Layer, ctx: &TreeCtx, chain: &mut Vec<String>) -> Option<Unit> {
+/// Keep only the exported layer's own raster mask separate. Dependencies and
+/// the final composite still render normally, including their raster masks.
+pub fn flatten_layer_full(layer: &Layer, ctx: &TreeCtx, chain: &mut Vec<String>) -> Option<(Unit, Option<MaskPlane>)> {
+    let mut mask = None;
+    let unit = flatten_unit_inner(layer, ctx, chain, Some(&mut mask))?;
+    let full = Unit { body: unit_full(&unit), under: Vec::new(), ..unit };
+    Some((full, mask))
+}
+
+fn flatten_unit_inner(layer: &Layer, ctx: &TreeCtx, chain: &mut Vec<String>, mask_out: Option<&mut Option<MaskPlane>>) -> Option<Unit> {
     if chain.iter().any(|c| c == &layer.id) {
         fail(&format!("layer {}: clip chain cycle", layer.id));
     }
     chain.push(layer.id.clone());
     let margin = layer.effects.as_ref().map(crate::effects::effects_margin).unwrap_or(0.0);
-    let unit = flatten_pixels(layer, ctx, chain, margin);
+    let unit = flatten_pixels(layer, ctx, mask_out, margin);
     chain.pop();
     let mut unit = unit?;
 
@@ -323,8 +334,28 @@ fn multiply_alpha_coverage(body: &mut [u8], plane: &[f64]) {
     }
 }
 
+/// Apply in the compositor, or transfer ownership to the PSD writer without
+/// changing a single source pixel (even where the mask is entirely black).
+fn apply_or_capture_mask(body: &mut [u8], mask: MaskPlane, out: Option<&mut Option<MaskPlane>>) {
+    if let Some(out) = out {
+        *out = Some(mask);
+        return;
+    }
+    for (pixel, luma) in body.chunks_exact_mut(4).zip(mask.luma) {
+        apply_mask_sample(pixel, luma);
+    }
+}
+
+fn apply_mask_sample(pixel: &mut [u8], luma: u8) {
+    let a = pixel[3];
+    if luma == 255 || a == 0 { return; }
+    let a2 = ties_even_u8_f64(a as f64 * luma as f64 / 255.0);
+    for c in &mut pixel[..3] { *c = sk_p(sk_u(a, *c), a2); }
+    pixel[3] = a2;
+}
+
 /// The layer's own pixels: transform + raster mask, no clip/fill yet.
-fn flatten_pixels(layer: &Layer, ctx: &TreeCtx, chain: &mut Vec<String>, margin: f64) -> Option<Unit> {
+fn flatten_pixels(layer: &Layer, ctx: &TreeCtx, mask_out: Option<&mut Option<MaskPlane>>, margin: f64) -> Option<Unit> {
     let is_solid = layer.kind == "solid";
     if !is_solid && (layer.kind != "image" || layer.image_file.is_none()) {
         return None;
@@ -372,48 +403,31 @@ fn flatten_pixels(layer: &Layer, ctx: &TreeCtx, chain: &mut Vec<String>, margin:
                         let mp = mk.get("maskPlacement").unwrap();
                         let get = |k: &str| mp.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
                         let luma = crate::placement_luma_of(mk, ctx.dir, get("x"), get("y"), get("width"), get("height"), rx0, ry0, rw, rh, &layer.id);
-                        for (si, l) in luma.iter().enumerate() {
-                            let p = si * 4;
-                            let a = surf[p + 3];
-                            if *l == 255 || a == 0 {
-                                continue;
-                            }
-                            let cc = [sk_u(a, surf[p]), sk_u(a, surf[p + 1]), sk_u(a, surf[p + 2])];
-                            let a2 = ties_even_u8_f64(a as f64 * (*l as f64) / 255.0);
-                            surf[p] = sk_p(cc[0], a2);
-                            surf[p + 1] = sk_p(cc[1], a2);
-                            surf[p + 2] = sk_p(cc[2], a2);
-                            surf[p + 3] = a2;
-                        }
+                        apply_or_capture_mask(&mut surf, MaskPlane { x: rx0, y: ry0, width: rw, luma }, mask_out);
                     } else {
                         let mf = mk.get("file").and_then(|v| v.as_str()).unwrap_or_else(|| fail(&format!("layer {}: mask without file", layer.id)));
                         let msrc = crate::decode_png_cached(&safe_join(ctx.dir, mf), mf);
                         if let Some((mx0, my0, mw, mh, mstore)) = affine_surface(&msrc, &eff_t, ctx.w as u32, ctx.h as u32) {
-                        for y in 0..rh {
-                            for x in 0..rw {
-                                let (gx, gy) = (rx0 + x as i64 - mx0, ry0 + y as i64 - my0);
+                            let mut captured = mask_out.map(|out| (out, Vec::with_capacity(rw * rh)));
+                            for (i, pixel) in surf.chunks_exact_mut(4).enumerate() {
+                                let gx = rx0 + (i % rw) as i64 - mx0;
+                                let gy = ry0 + (i / rw) as i64 - my0;
                                 let l = if gx >= 0 && gy >= 0 && (gx as usize) < mw && (gy as usize) < mh {
                                     let mi = ((gy as usize) * mw + gx as usize) * 4;
                                     let ma = mstore[mi + 3];
-                                    let (r, g2, b2) = (sk_u(ma, mstore[mi]) as f64, sk_u(ma, mstore[mi + 1]) as f64, sk_u(ma, mstore[mi + 2]) as f64);
-                                    ties_even_u8_f64(0.2126 * r + 0.7152 * g2 + 0.0722 * b2)
+                                    let (r, g, b) = (sk_u(ma, mstore[mi]) as f64, sk_u(ma, mstore[mi + 1]) as f64, sk_u(ma, mstore[mi + 2]) as f64);
+                                    ties_even_u8_f64(0.2126 * r + 0.7152 * g + 0.0722 * b)
+                                } else { 0 };
+                                if let Some((_, plane)) = &mut captured {
+                                    plane.push(l);
                                 } else {
-                                    0
-                                };
-                                let si = (y * rw + x) * 4;
-                                let a = surf[si + 3];
-                                if l == 255 || a == 0 {
-                                    continue;
+                                    apply_mask_sample(pixel, l);
                                 }
-                                let c = [sk_u(a, surf[si]), sk_u(a, surf[si + 1]), sk_u(a, surf[si + 2])];
-                                let a2 = ties_even_u8_f64(a as f64 * (l as f64) / 255.0);
-                                surf[si] = sk_p(c[0], a2);
-                                surf[si + 1] = sk_p(c[1], a2);
-                                surf[si + 2] = sk_p(c[2], a2);
-                                surf[si + 3] = a2;
+                            }
+                            if let Some((out, luma)) = captured {
+                                *out = Some(MaskPlane { x: rx0, y: ry0, width: rw, luma });
                             }
                         }
-                    }
                     }
                 }
             }
@@ -510,19 +524,8 @@ fn flatten_pixels(layer: &Layer, ctx: &TreeCtx, chain: &mut Vec<String>, margin:
     } else {
         mask_luma_of(layer.mask.as_ref(), ctx.dir, img.w, img.h, &layer.id)
     };
-    if let Some(m) = &mask_luma {
-        for (s, l) in img.px.chunks_exact_mut(4).zip(m.iter()) {
-            let a = s[3];
-            if *l == 255 || a == 0 {
-                continue;
-            }
-            let c = [sk_u(a, s[0]), sk_u(a, s[1]), sk_u(a, s[2])];
-            let a2 = ties_even_u8_f64(a as f64 * (*l as f64) / 255.0);
-            s[0] = sk_p(c[0], a2);
-            s[1] = sk_p(c[1], a2);
-            s[2] = sk_p(c[2], a2);
-            s[3] = a2;
-        }
+    if let Some(luma) = mask_luma {
+        apply_or_capture_mask(&mut img.px, MaskPlane { x: dx, y: dy, width: img.w as usize, luma }, mask_out);
     }
     // the unit rect: layerRect(margin) — the placement grown by the effect
     // reach and clamped to the canvas; body = the clipped pixel block over
@@ -551,7 +554,6 @@ fn flatten_pixels(layer: &Layer, ctx: &TreeCtx, chain: &mut Vec<String>, margin:
                 .copy_from_slice(&img.px[src_row + (ix0 - dx) as usize * 4..src_row + (ix0 - dx) as usize * 4 + span]);
         }
     }
-    let _ = chain;
     Some(Unit { x0: rx0, y0: ry0, bw, bh, body, under: Vec::new() })
 }
 
@@ -665,7 +667,11 @@ fn group_mask_luma(mask: &serde_json::Value, ctx: &TreeCtx, id: &str) -> Option<
     if x1 > x0 && y1 > y0 {
         for y in 0..(y1 - y0) {
             for x in 0..(x1 - x0) {
-                let si = ((y as usize) * img.w as usize + x as usize) * 4;
+                // When the placement begins outside the canvas, the clipped
+                // destination still samples the corresponding source offset.
+                let sx = x + (x0 - px);
+                let sy = y + (y0 - py);
+                let si = ((sy as usize) * img.w as usize + sx as usize) * 4;
                 let a = img.px[si + 3];
                 let (r, g, b) = (
                     sk_u(a, img.px[si]) as f64,

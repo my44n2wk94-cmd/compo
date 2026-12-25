@@ -6,8 +6,9 @@
  * rasterizes the layer into tiles (bake-on-paint); save writes modified
  * pixels back to images/ BEFORE the manifest (the agent-write contract).
  */
-import { compose, hasPixels, TreeRenderer, type ComposePlatform, type DrawableImage, type RenderRect } from '../../src/compose.js';
+import { compose, hasPixels, renderMaskPlane, TreeRenderer, type ComposePlatform, type DrawableImage, type RenderRect } from '../../src/compose.js';
 import { applyMergeDown, mergeDownSubset, planMergeDown } from '../../src/merge-down.js';
+import { referencedFiles as projectFiles } from '../../src/hygiene.js';
 import { heldClips, relinkCopiedClipping, settleClipping, stackUnder } from '../../src/clip-stack.js';
 import { alignOffset, distributeOffsets, ALIGN_LABELS, DISTRIBUTE_LABELS, type AlignKind, type DistributeKind, type Box } from './align.js';
 import { RasterStore, TILE, tileCoordsFor, tileKey } from '../../src/paint/tiles.js';
@@ -17,7 +18,7 @@ import type { Layer, LayerShape, Manifest, DocPath, ShapeSubpath, ShapeStrokeSpe
 import type { Backend, ProjectData, FileStat, ProjectStat } from './backend.js';
 import { keepForSnapshots, loadSnapshots, type Snapshot } from './snapshots.js';
 import { reconcile, sameRecord, type ReconcileResult, type Side } from './reconcile.js';
-import { LiveCompositor, type PaintedLayer } from './live.js';
+import { LiveCompositor, paintedMaskAsset, type PaintedLayer } from './live.js';
 import { rasterizeTextToCanvas } from './text-tool.js';
 import { rasterizeShapePixels, shapeSubpaths, strokeRoom } from './shape.js';
 import { rasterizeSubpathsCoverage } from '../../src/paint/pathfill.js';
@@ -41,11 +42,14 @@ async function decodeDeepAsset(bytes: Uint8Array, container: 'exr' | 'hdr' | 'pn
   if (container === 'exr' || container === 'hdr') {
     const { rgba, width, height } = container === 'exr' ? await readExr(bytes) : readHdr(bytes);
     const enc = new Float32Array(rgba.length);
-    for (let i = 0; i < rgba.length; i++) {
-      const v = rgba[i];
-      const m = Math.abs(v);
-      const e = m <= 0.0031308 ? m * 12.92 : 1.055 * Math.pow(m, 1 / 2.4) - 0.055;
-      enc[i] = v < 0 ? -e : e;
+    for (let p = 0; p < rgba.length; p += 4) {
+      for (let c = 0; c < 3; c++) {
+        const v = rgba[p + c];
+        const m = Math.abs(v);
+        const e = m <= 0.0031308 ? m * 12.92 : 1.055 * Math.pow(m, 1 / 2.4) - 0.055;
+        enc[p + c] = v < 0 ? -e : e;
+      }
+      enc[p + 3] = rgba[p + 3]; // alpha is linear coverage
     }
     return { width, height, rgba: enc };
   }
@@ -63,6 +67,39 @@ async function deepContainerOf(rel: string, bytes: () => Promise<Uint8Array>): P
   if (lower.endsWith('.hdr')) return 'hdr';
   const info = pngInfo(await bytes());
   return info && info.bitDepth === 16 ? 'png16' : null;
+}
+
+/** Capture committed pixels even before the next viewport repaint. */
+function rasterCanvas(store: RasterStore): HTMLCanvasElement {
+  const cv = document.createElement('canvas');
+  cv.width = store.width;
+  cv.height = store.height;
+  const pixels = new ImageData(cv.width, cv.height);
+  store.exportTo(pixels.data, cv.width);
+  cv.getContext('2d')!.putImageData(pixels, 0, 0);
+  return cv;
+}
+
+/** Keep the container and float precision through geometry edits. Use the
+ *  decoded result for the preview so it matches a save and reload. */
+async function transformDeep(base: DeepAsset, kind: 'png16' | 'exr' | 'hdr', w: number, h: number, mirror?: 'x' | 'y'): Promise<GeometryAsset> {
+  const { resamplePlaneBilinear, planeToUint16, planeToLinearFloat } = await import('../../src/deepcompose.js');
+  let plane = premultiply(base.rgba);
+  if (mirror) {
+    const out = new Float32Array(plane.length);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = 4 * (y * w + x);
+      const j = 4 * (mirror === 'x' ? y * w + w - 1 - x : (h - 1 - y) * w + x);
+      out.set(plane.subarray(i, i + 4), j);
+    }
+    plane = out;
+  } else {
+    plane = resamplePlaneBilinear(plane, base.width, base.height, w, h);
+  }
+  const bytes = kind === 'png16' ? await encodePng16(planeToUint16(plane), w, h)
+    : kind === 'exr' ? await writeExr(planeToLinearFloat(plane), w, h) : writeHdr(planeToLinearFloat(plane), w, h);
+  const deep = await decodeDeepAsset(bytes, kind);
+  return { deep, url: `data:application/octet-stream;base64,${toBase64(bytes)}`, bitmap: ditheredViewCanvas(deep) };
 }
 
 /** The dithered 8-bit view of a deep asset, as an editable canvas (the
@@ -142,8 +179,13 @@ export interface DroppedPaint {
   layer: PaintedLayer;
 }
 
+type LayerFocus = { active: string | null; selected: string[] };
+// The inactive side of a file change. Even an empty slot matters: painting
+// after a resize creates a new store that must travel back on redo.
+type PaintSwap = { id: string; mask: boolean; layer?: PaintedLayer };
+type GeometryAsset = { url: string; bitmap: DrawableImage; deep?: DeepAsset };
 export type HistoryEntry =
-  | { type: 'manifest'; label: string; before: string; after: string }
+  | { type: 'manifest'; label: string; before: string; after: string; focus?: { before: LayerFocus; after: LayerFocus }; swaps?: PaintSwap[] }
   | { type: 'sync'; label: string; before: string; after: string; files: SyncFile[]; dropped: DroppedPaint[] }
   | {
       type: 'paint';
@@ -247,7 +289,16 @@ export class DocumentModel {
   proof: { name: string; lookups: ProofLookups; proofsColors: boolean; warnsGamut: boolean } | null = null;
   private compositeProof: HTMLCanvasElement | null = null;
   activeLayerId: string | null = null;
-  dirty = false;
+  private unsaved = false;
+  private editRevision = 0;
+  private loadId = 0;
+  get dirty(): boolean { return this.unsaved; }
+  set dirty(value: boolean) {
+    // Repeated edits include paint-only changes, undo/redo and live controls.
+    if (value) this.editRevision++;
+    this.unsaved = value;
+  }
+  get revision(): number { return this.editRevision; }
   readonly live: LiveCompositor;
 
   private past: HistoryEntry[] = [];
@@ -561,6 +612,7 @@ export class DocumentModel {
   }
 
   async load(data: ProjectData): Promise<void> {
+    const loadId = ++this.loadId;
     const manifest = data.manifest as Manifest;
     this.dir = data.dir;
     this.manifest = manifest;
@@ -569,12 +621,23 @@ export class DocumentModel {
     this.deepAssets.clear();
     this.deepBases.clear();
     this.painted.clear();
+    this.paintedMasks.clear();
+    this.paintedMaskLayers.clear();
+    this.failedAssets.clear();
+    this.assetFetches.clear();
+    this.assetLru.clear();
+    this.thumbCache.clear();
+    this.thumbQueue.length = 0;
+    this.thumbAttempts.clear();
+    this.failedThumbs.clear();
     this.selectedIds.clear();
     this.animFrames.clear();
     for (const [rel, dataUrl] of Object.entries(data.files)) {
       // 8-bit pixels stay on disk; ensureAssets() decodes the visible set
-      if (await deepContainerOf(rel, () => dataUrlBytes(dataUrl))) await this.installDeep(rel, dataUrl);
+      if (loadId !== this.loadId) return;
+      await this.installDeep(rel, dataUrl);
     }
+    if (loadId !== this.loadId) return;
     this.activeLayerId = manifest.layers.at(-1)?.id ?? null;
     this.past = [];
     this.future = [];
@@ -586,7 +649,9 @@ export class DocumentModel {
     // the base the next external write is merged on, and what every file
     // looked like at that moment
     this.baseJson = JSON.stringify(manifest);
-    this.fileStats = (await this.backend.statProject(data.dir).catch(() => null))?.files ?? {};
+    const stat = await this.backend.statProject(data.dir).catch(() => null);
+    if (loadId !== this.loadId) return;
+    this.fileStats = stat?.files ?? {};
     this.dirty = false;
     this.acc = null;
     this.live.invalidateAll();
@@ -594,7 +659,7 @@ export class DocumentModel {
     // visible stack actually reads (deep assets keep their eager path —
     // their float planes have no on-demand equivalent)
     await this.ensureAssets();
-    this.recompose();
+    if (loadId === this.loadId) this.recompose();
   }
 
   // ---- lazy asset cache ----------------------------------------------------
@@ -675,6 +740,7 @@ export class DocumentModel {
    *  file regardless of visibility (export-style consumers). */
   async ensureAssets(all = false): Promise<number> {
     if (!this.dir) return 0;
+    const dir = this.dir, loadId = this.loadId;
     // an in-flight import write owns the disk — read only complete files
     if (this.pendingAssetWrites) {
       try {
@@ -683,32 +749,26 @@ export class DocumentModel {
         /* the import flow surfaces the write error itself */
       }
     }
-    const wanted = all
-      ? new Set(this.layers.flatMap((l) => {
-          const out: string[] = [];
-          if (l.kind === 'image' && l.imageFile) out.push(l.imageFile);
-          if (l.mask) out.push(l.mask.file);
-          const pattern = l.effects?.patternOverlay;
-          if (pattern?.patternFile) out.push(pattern.patternFile);
-          return out;
-        }))
-      : this.neededRels();
+    if (loadId !== this.loadId) return 0;
+    const wanted = all ? this.referencedFiles() : this.neededRels();
     const queue = [...wanted].filter((rel) => !this.assets.has(rel) && !this.deepAssets.has(rel) && !this.assetGaveUp(rel));
     let decoded = 0;
     const lane = async (): Promise<void> => {
       for (;;) {
         const rel = queue.shift();
-        if (!rel) return;
+        if (!rel || loadId !== this.loadId) return;
         let p = this.assetFetches.get(rel);
         if (!p) {
           p = (async () => {
-            const bytes = await this.backend.readProjectImage(this.dir!, rel);
+            const bytes = await this.backend.readProjectImage(dir, rel);
             const bitmap = await createImageBitmap(new Blob([bytes as unknown as BlobPart], { type: 'image/png' }));
+            if (loadId !== this.loadId || dir !== this.dir) { bitmap.close(); return; }
             this.installAsset(rel, bitmap);
             this.failedAssets.delete(rel);
             decoded++;
           })()
             .catch((e) => {
+              if (loadId !== this.loadId) return;
               // ENOENT = the read raced the import flush — the file will land;
               // it must not consume a try. Anything else counts toward the cap.
               const msg = String((e as Error)?.message ?? e);
@@ -717,7 +777,7 @@ export class DocumentModel {
                 console.warn(`资产 ${rel} 解码失败（第 ${this.failedAssets.get(rel)} 次）：`, e);
               }
             })
-            .finally(() => this.assetFetches.delete(rel));
+            .finally(() => { if (this.assetFetches.get(rel) === p) this.assetFetches.delete(rel); });
           this.assetFetches.set(rel, p);
         }
         await p;
@@ -804,19 +864,23 @@ export class DocumentModel {
       for (;;) {
         const rel = this.thumbQueue.shift();
         if (!rel) return;
+        const loadId = this.loadId;
         try {
           if (this.pendingAssetWrites) {
             // the panel renders before an import's flush has registered or
             // finished — read only complete files, and let anything that
             // raced the writer retry once it settles
             try { await this.pendingAssetWrites; } catch { /* import surfaces it */ }
+            if (loadId !== this.loadId) continue;
             this.failedThumbs.clear();
             this.thumbAttempts.delete(rel);
           }
           const bytes = await this.backend.readProjectImage(this.dir!, rel);
           const bmp = await createImageBitmap(new Blob([bytes as unknown as BlobPart], { type: 'image/png' }), { resizeHeight: 34, resizeQuality: 'low' });
+          if (loadId !== this.loadId) { bmp.close(); continue; }
           this.thumbCache.set(rel, bmp);
         } catch {
+          if (loadId !== this.loadId) continue;
           // the first panel render beats the flush's registration, so an
           // absent file here usually means "not written YET" — back off and
           // retry instead of hammering the server (or giving up for good)
@@ -1155,9 +1219,29 @@ export class DocumentModel {
     return out;
   }
 
-  pushManifestHistory(before: string, label: string): void {
+  // Swap only the channels whose files changed. Doing this before recompose
+  // prevents a stale tile store from hiding the newly selected asset.
+  private swapPaint(swaps: PaintSwap[]): void {
+    for (const slot of swaps) {
+      const map = slot.mask ? this.paintedMaskLayers : this.painted;
+      const current = map.get(slot.id);
+      if (slot.layer) map.set(slot.id, slot.layer);
+      else map.delete(slot.id);
+      if (slot.mask) {
+        if (slot.layer) this.paintedMasks.set(slot.id, slot.layer.store);
+        else this.paintedMasks.delete(slot.id);
+      }
+      slot.layer = current;
+    }
+    this.pixelRev++;
+    this.live.invalidateAll();
+  }
+
+  pushManifestHistory(before: string, label: string, previousFocus?: LayerFocus, swaps?: PaintSwap[]): void {
     if (!this.manifest) return;
-    this.past.push({ type: 'manifest', label, before, after: this.snapshot() });
+    if (swaps) this.swapPaint(swaps);
+    const focus = previousFocus && { before: previousFocus, after: this.layerFocus() };
+    this.past.push({ type: 'manifest', label, before, after: this.snapshot(), focus, swaps });
     if (this.past.length > HISTORY_LIMIT) this.past.shift();
     this.future = [];
     this.dirty = true;
@@ -1229,8 +1313,16 @@ export class DocumentModel {
     this.handTrail = null;
   }
 
-  private restoreManifest(json: string): void {
+  private layerFocus(): LayerFocus {
+    return { active: this.activeLayerId, selected: [...this.selectedIds] };
+  }
+
+  private restoreManifest(json: string, focus?: LayerFocus): void {
     this.manifest = JSON.parse(json);
+    if (focus) {
+      this.activeLayerId = focus.active;
+      this.selectedIds = new Set(focus.selected);
+    }
     if (!this.layers.some((l) => l.id === this.activeLayerId)) {
       this.activeLayerId = this.layers.at(-1)?.id ?? null;
     }
@@ -1244,8 +1336,9 @@ export class DocumentModel {
     const entry = this.past.pop();
     if (!entry || !this.manifest) return false;
     if (entry.type === 'manifest' || entry.type === 'sync') {
+      if (entry.type === 'manifest' && entry.swaps) this.swapPaint(entry.swaps);
       this.future.push({ ...entry, before: entry.after, after: this.snapshot() });
-      this.restoreManifest(entry.before);
+      this.restoreManifest(entry.before, entry.type === 'manifest' ? entry.focus?.before : undefined);
       // rejecting an adopted external write puts its pixels back too
       if (entry.type === 'sync') this.rewindSync(entry, 'before');
     } else {
@@ -1274,8 +1367,9 @@ export class DocumentModel {
     const entry = this.future.pop();
     if (!entry || !this.manifest) return false;
     if (entry.type === 'manifest' || entry.type === 'sync') {
+      if (entry.type === 'manifest' && entry.swaps) this.swapPaint(entry.swaps);
       this.past.push({ ...entry, before: this.snapshot(), after: entry.after });
-      this.restoreManifest(entry.after);
+      this.restoreManifest(entry.after, entry.type === 'manifest' ? entry.focus?.after : undefined);
       if (entry.type === 'sync') this.rewindSync(entry, 'after');
     } else {
       const isMask = (entry as { mask?: boolean }).mask === true;
@@ -1363,6 +1457,7 @@ export class DocumentModel {
     const cur = this.getRaster(layerId);
     if (!cur || n < 0 || n > this.past.length) return null;
     const tiles = new Map<string, Uint8ClampedArray>();
+    let width = cur.width, height = cur.height;
     for (const [k, t] of cur.tiles) tiles.set(k, t.slice());
     for (let i = this.past.length - 1; i >= n; i--) {
       const e = this.past[i];
@@ -1375,18 +1470,25 @@ export class DocumentModel {
         }
         continue;
       }
-      // manifest boundary: an imageFile change means every earlier state's
-      // pixels are the older file verbatim
+      // A resize can cross more than one file on the way to the requested step.
       const before = JSON.parse(e.before) as Manifest;
       const after = JSON.parse(e.after) as Manifest;
       const bl = before.layers.find((l) => l.id === layerId);
       const al = after.layers.find((l) => l.id === layerId);
       if (al?.imageFile !== bl?.imageFile) {
         if (!bl?.imageFile) return null;
-        return await this.rasterFromFile(bl.imageFile);
+        const slot = e.type === 'manifest' && e.swaps?.find(s => s.id === layerId && !s.mask);
+        if (!slot) return this.rasterFromFile(bl.imageFile);
+        // An unpainted intermediate size has a file but no cached tiles. Keep walking.
+        const previous = slot.layer?.store ?? await this.rasterFromFile(bl.imageFile);
+        if (!previous) return null;
+        width = previous.width;
+        height = previous.height;
+        tiles.clear();
+        for (const [k, tile] of previous.tiles) tiles.set(k, tile.slice());
       }
     }
-    const store = new RasterStore(cur.width, cur.height);
+    const store = new RasterStore(width, height);
     for (const [k, t] of tiles) store.tiles.set(k, t);
     return store;
   }
@@ -1829,16 +1931,21 @@ export class DocumentModel {
     canvas.width = this.manifest.canvas.width;
     canvas.height = this.manifest.canvas.height;
     const maskFile = layer.mask?.file;
+    const maskPaintPlacement = layer.mask?.maskLinked === false && layer.mask.maskPlacement
+      ? { ...layer.mask.maskPlacement } : undefined;
     if (maskFile) {
       const bitmap = this.assets.get(maskFile);
       if (bitmap) {
-        const cv = document.createElement('canvas');
-        cv.width = bitmap.width;
-        cv.height = bitmap.height;
-        const cx = cv.getContext('2d')!;
-        cx.drawImage(bitmap as CanvasImageSource, 0, 0);
-        store.loadFrom(cx.getImageData(0, 0, bitmap.width, bitmap.height).data, bitmap.width);
-        canvas.getContext('2d')!.drawImage(bitmap as CanvasImageSource, 0, 0);
+        const target = canvas.getContext('2d')!;
+        if (maskPaintPlacement) {
+          const mp = maskPaintPlacement;
+          target.imageSmoothingEnabled = mp.width !== bitmap.width || mp.height !== bitmap.height;
+          target.imageSmoothingQuality = 'high';
+          target.drawImage(bitmap as CanvasImageSource, mp.x, mp.y, mp.width, mp.height);
+        } else {
+          target.drawImage(bitmap as CanvasImageSource, 0, 0);
+        }
+        store.loadFrom(target.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width);
       }
     } else {
       // attach a full-white canvas-size mask — reveal everything, then paint
@@ -1857,21 +1964,20 @@ export class DocumentModel {
       });
     }
     this.paintedMasks.set(layerId, store);
-    this.paintedMaskLayers.set(layerId, { store, strokeDisplay: null, canvas, dirtyTiles: new Set() });
+    this.paintedMaskLayers.set(layerId, { store, strokeDisplay: null, canvas, dirtyTiles: new Set(), maskPaintPlacement });
     return store;
+  }
+
+  private committedMaskAsset(layer: Layer): HTMLCanvasElement | undefined {
+    const p = this.paintedMaskLayers.get(layer.id);
+    if (!p || !layer.mask) return undefined;
+    return paintedMaskAsset(rasterCanvas(p.store), p.maskPaintPlacement, this.assets.get(layer.mask.file));
   }
 
   /** Exports a painted mask as a PNG data URL (grayscale luma). */
   exportMaskPng(layerId: string): string | null {
-    const store = this.paintedMasks.get(layerId);
-    if (!store || !this.manifest) return null;
-    const buffer = new Uint8ClampedArray(this.manifest.canvas.width * this.manifest.canvas.height * 4);
-    store.exportTo(buffer, this.manifest.canvas.width);
-    const cv = document.createElement('canvas');
-    cv.width = this.manifest.canvas.width;
-    cv.height = this.manifest.canvas.height;
-    cv.getContext('2d')!.putImageData(new ImageData(buffer, cv.width, cv.height), 0, 0);
-    return cv.toDataURL('image/png');
+    const layer = this.layers.find((l) => l.id === layerId);
+    return layer ? this.committedMaskAsset(layer)?.toDataURL('image/png') ?? null : null;
   }
 
   paintedLayer(layerId: string): PaintedLayer | undefined {
@@ -1936,13 +2042,7 @@ export class DocumentModel {
     const store = p.store;
     // natural size — the raster IS the asset's resolution; exporting at
     // canvas size would break the layer-local invariant on reload
-    const buffer = new Uint8ClampedArray(store.width * store.height * 4);
-    store.exportTo(buffer, store.width);
-    const cv = document.createElement('canvas');
-    cv.width = store.width;
-    cv.height = store.height;
-    cv.getContext('2d')!.putImageData(new ImageData(buffer, cv.width, cv.height), 0, 0);
-    return cv.toDataURL('image/png');
+    return rasterCanvas(store).toDataURL('image/png');
   }
 
   /** Registers a freshly created empty layer (transparent PNG written on save). */
@@ -1955,22 +2055,36 @@ export class DocumentModel {
     this.painted.set(layerId, { store, strokeDisplay: null, canvas, dirtyTiles: new Set() });
   }
 
-  /** Writes pixels for a layer whose PNG doesn't exist yet (new layers). */
-  async materializeLayerPng(layerId: string): Promise<void> {
-    const layer = this.layers.find((l) => l.id === layerId);
-    if (!layer || layer.kind !== 'image' || layer.imageFile || !this.dir || !this.manifest) return;
+  /** Prepare the file privately. No manifest, selection or history changes until
+   *  the write succeeds, even if an autosave runs while the backend awaits. */
+  private async writeBlankLayerPng(layerId: string): Promise<string | null> {
+    if (!this.dir || !this.manifest) return null;
+    const { dir, loadId } = this;
     const rel = `images/${layerId}.png`;
     const cv = document.createElement('canvas');
     cv.width = this.manifest.canvas.width;
     cv.height = this.manifest.canvas.height;
     const dataUrl = cv.toDataURL('image/png');
-    await this.backend.writeImage(this.dir, rel, dataUrl);
+    if (!dataUrl.startsWith('data:image/png;')) throw new Error('无法生成图层图片');
+    await this.backend.writeImage(dir, rel, dataUrl);
+    if (loadId !== this.loadId || dir !== this.dir || !this.manifest) return null;
+    if (cv.width !== this.manifest.canvas.width || cv.height !== this.manifest.canvas.height) {
+      throw new Error('画布尺寸已变化，请重新新建图层');
+    }
     this.dataUrls.set(rel, dataUrl);
-    this.installAsset(rel, await loadBitmap(dataUrl));
-    this.withUndo('新建图层像素', (m) => {
-      const target = m.layers.find((l) => l.id === layerId)!;
-      target.imageFile = rel;
-    });
+    this.installAsset(rel, cv);
+    return rel;
+  }
+
+  /** Fill a missing PNG on an existing layer, never create a second undo step. */
+  async materializeLayerPng(layerId: string): Promise<void> {
+    const layer = this.layers.find(l => l.id === layerId);
+    if (!layer || layer.kind !== 'image' || layer.imageFile) return;
+    const rel = await this.writeBlankLayerPng(layerId);
+    if (!rel || !this.layers.includes(layer) || layer.imageFile) return;
+    layer.imageFile = rel;
+    this.dirty = true;
+    this.recompose();
   }
 
   /** Notify listeners (panels, status bar) without touching history. */
@@ -2104,7 +2218,7 @@ export class DocumentModel {
       });
     if (!subset.length) return null;
     const sub = { ...this.manifest, layers: subset } as Manifest;
-    return compose(sub, this.assets, browserPlatform) as unknown as HTMLCanvasElement;
+    return compose(sub, this.snapshotAssets(), browserPlatform) as unknown as HTMLCanvasElement;
   }
 
   /** Float-plane export of a deep document (the export dialog's PNG-16,
@@ -2138,7 +2252,16 @@ export class DocumentModel {
 
   async save(): Promise<void> {
     if (!this.manifest || !this.dir) return;
-    // pixels first, manifest last — a reader never sees a torn state
+    const saveDir = this.dir, loadId = this.loadId;
+    this.stampProvenance();
+    const savedState = this.snapshot();
+    const saveRevision = this.editRevision;
+    const manifestJson = JSON.stringify(this.manifest, null, 2) + '\n';
+    // Both exporters snapshot the committed tile stores synchronously, before
+    // even the first async encoder can yield to the next edit.
+    const writes: Array<{ rel: string; dataUrl: string | Promise<string | null> }> = [];
+    // Capture the pixel payloads before writing any of them. The manifest is
+    // written from the same snapshot after all referenced pixels are durable.
     for (const layerId of this.painted.keys()) {
       const layer = this.layers.find((l) => l.id === layerId);
       if (!layer?.imageFile) continue;
@@ -2147,28 +2270,38 @@ export class DocumentModel {
         // deep layer: 8-bit paint patches merge onto the float base
         // (takePainted — untouched pixels keep deep precision), and the
         // container round-trips (PNG-16 / EXR) instead of flattening to 8
-        const dataUrl = await this.exportPaintedDeep(layerId);
-        if (dataUrl) await this.backend.writeImage(this.dir, layer.imageFile, dataUrl);
-        continue;
+        writes.push({ rel: layer.imageFile, dataUrl: this.exportPaintedDeep(layerId) });
+      } else {
+        const dataUrl = this.exportPaintedPng(layerId);
+        if (dataUrl) writes.push({ rel: layer.imageFile, dataUrl });
       }
-      const dataUrl = this.exportPaintedPng(layerId);
-      if (dataUrl) await this.backend.writeImage(this.dir, layer.imageFile, dataUrl);
     }
     for (const layerId of this.paintedMasks.keys()) {
       const layer = this.layers.find((l) => l.id === layerId);
       if (!layer?.mask) continue;
       const dataUrl = this.exportMaskPng(layerId);
-      if (dataUrl) await this.backend.writeImage(this.dir, layer.mask.file, dataUrl);
+      if (dataUrl) writes.push({ rel: layer.mask.file, dataUrl });
     }
-    this.stampProvenance();
-    await this.backend.writeManifest(this.dir, JSON.stringify(this.manifest, null, 2) + '\n');
-    this.dirty = false;
-    // synchronous, the moment the manifest has landed and before any further
-    // await: a page torn down during an unload flush must not leave a crash
-    // journal of strokes that are already on disk
-    this.onSaved?.();
-    this.baseJson = JSON.stringify(this.manifest);
-    const stat = await this.backend.statProject(this.dir).catch(() => null);
+    const urls = await Promise.all(writes.map((write) => write.dataUrl));
+    if (loadId !== this.loadId || saveDir !== this.dir) return;
+    // Pixels first: never publish references to an image that failed to write.
+    for (const [i, { rel }] of writes.entries()) {
+      const url = urls[i];
+      if (!url) throw new Error(`无法保存图像：${rel}`);
+      await this.backend.writeImage(saveDir, rel, url);
+    }
+    await this.backend.writeManifest(saveDir, manifestJson);
+    if (loadId !== this.loadId || saveDir !== this.dir) return;
+    // A user may edit while payload generation or I/O is in flight. Keep the
+    // newer in-memory work dirty; the disk baseline is exactly what landed.
+    const unchanged = this.editRevision === saveRevision && this.snapshot() === savedState;
+    this.unsaved = !unchanged; // finishing a save is not an edit
+    // A page torn down during an unload flush must retain the journal if a
+    // newer edit arrived after this save's snapshot.
+    if (unchanged) this.onSaved?.();
+    this.baseJson = savedState;
+    const stat = await this.backend.statProject(saveDir).catch(() => null);
+    if (loadId !== this.loadId || saveDir !== this.dir) return;
     if (stat) this.fileStats = stat.files;
     this.onChange();
   }
@@ -2203,6 +2336,25 @@ export class DocumentModel {
   private baseJson = '';
   private fileStats: Record<string, FileStat> = {};
 
+  /** Copy only a flushed project. Read exact bytes, not the import/blank-layer
+   *  cache. Check before writing and again before the caller leaves this tab. */
+  async copySavedProject(dst: string): Promise<boolean> {
+    if (!this.dir || !this.manifest || this.dirty) return false;
+    const dir = this.dir, loadId = this.loadId, rev = this.editRevision;
+    const current = () => dir === this.dir && loadId === this.loadId && rev === this.editRevision && !this.dirty;
+    const json = JSON.stringify(this.manifest, null, 2) + '\n';
+    const files: Record<string, string> = Object.create(null);
+    // Unlike rendered images, smart originals and review attachments need not be decodable as bitmaps.
+    for (const rel of projectFiles(this.manifest)) {
+      const bytes = await this.backend.readProjectImage(dir, rel);
+      if (!current()) return false;
+      if (!bytes.length) throw new Error(`另存为失败：资源为空 ${rel}`);
+      files[rel] = bytesDataUrl(bytes, rel);
+    }
+    await this.backend.saveProjectAs(dst, json, files);
+    return current();
+  }
+
   /** every file the manifest points at */
   private referencedFiles(): Set<string> {
     const out = new Set<string>();
@@ -2218,10 +2370,13 @@ export class DocumentModel {
 
   /** a deep layer's float plane + dithered 8-bit view for the tools */
   private async installDeep(rel: string, dataUrl: string): Promise<void> {
-    const container = await deepContainerOf(rel, () => dataUrlBytes(dataUrl));
-    if (!container) return;
+    const loadId = this.loadId;
+    const bytes = await dataUrlBytes(dataUrl);
+    const container = await deepContainerOf(rel, async () => bytes);
+    if (!container || loadId !== this.loadId) return;
+    const asset = await decodeDeepAsset(bytes, container);
+    if (loadId !== this.loadId) return;
     this.dataUrls.set(rel, dataUrl);
-    const asset = await decodeDeepAsset(await dataUrlBytes(dataUrl), container);
     this.deepAssets.set(rel, asset);
     this.deepBases.set(rel, ditherQuantize(premultiply(asset.rgba), asset.width, asset.height));
     this.assets.set(rel, ditheredViewCanvas(asset) as unknown as DrawableImage);
@@ -2268,6 +2423,7 @@ export class DocumentModel {
     for (const id of r.dropPaintMasks) {
       const layer = this.paintedMaskLayers.get(id);
       if (layer) dropped.push({ id, mask: true, layer });
+      this.paintedMasks.delete(id);
       this.paintedMaskLayers.delete(id);
     }
     this.manifest = r.manifest;
@@ -2326,8 +2482,13 @@ export class DocumentModel {
     // a session store the owner gave up comes back with the rejection
     for (const d of dropped) {
       const stores = d.mask ? this.paintedMaskLayers : this.painted;
-      if (side === 'before') stores.set(d.id, d.layer);
-      else stores.delete(d.id);
+      if (side === 'before') {
+        stores.set(d.id, d.layer);
+        if (d.mask) this.paintedMasks.set(d.id, d.layer.store);
+      } else {
+        stores.delete(d.id);
+        if (d.mask) this.paintedMasks.delete(d.id);
+      }
     }
     const wanted = this.referencedFiles();
     for (const f of files) {
@@ -2363,7 +2524,9 @@ export class DocumentModel {
   }
 
   /** A painted deep layer saved back to its container (PNG-16 / EXR / .hdr). */
-  async exportPaintedDeep(layerId: string): Promise<string | null> {    const layer = this.layers.find((l) => l.id === layerId);
+  async exportPaintedDeep(layerId: string): Promise<string | null> {
+    const loadId = this.loadId;
+    const layer = this.layers.find((l) => l.id === layerId);
     if (!layer?.imageFile) return null;
     const base = this.deepAssets.get(layer.imageFile);
     const base8 = this.deepBases.get(layer.imageFile);
@@ -2394,12 +2557,118 @@ export class DocumentModel {
       for (let i = 0; i < rgba.length; i++) u16[i] = Math.round(Math.min(1, Math.max(0, rgba[i])) * 65535);
       bytes = await encodePng16(u16, base.width, base.height);
     }
+    if (loadId !== this.loadId) return null;
     // refresh the session state so the next save diffs against the new base
     this.deepAssets.set(layer.imageFile, { width: base.width, height: base.height, rgba });
     const dithered = ditherQuantize(premultiply(rgba), base.width, base.height);
     this.deepBases.set(layer.imageFile, dithered);
     this.dataUrls.set(layer.imageFile, `data:application/octet-stream;base64,${toBase64(bytes)}`);
     return this.dataUrls.get(layer.imageFile)!;
+  }
+
+  /** Render one layer's source pixels in document space, clip them by the
+   * document-space selection and editable raster mask, then trim only the
+   * transparent outside. Other layer appearance controls stay on the copy. */
+  private selectionDuplicatePayload(
+    layerId: string,
+    selection: { mask: Uint8Array; width: number; height: number },
+  ): { dataUrl: string; maskDataUrl: string | null; width: number; height: number; x: number; y: number } | null {
+    if (!this.manifest) return null;
+    // Bake only the source raster's document-space transform. Layer appearance
+    // (opacity, blend, effects, clipping and live masks) remains editable on the
+    // duplicate; the raster mask is copied as its own cropped resource below.
+    const layer = this.layers.find((l) => l.id === layerId);
+    if (!layer || (layer.kind !== 'image' && layer.kind !== 'solid')) return null;
+    // A timeline layer's visible frame depends on playback state; a static
+    // compose would silently copy frame zero and leave broken animation links.
+    if (layer.kind === 'image' && (layer.animation || layer.keyframes?.length)) return null;
+    const rasterLayer = { ...layer };
+    delete rasterLayer.parentId;
+    delete rasterLayer.clipTo;
+    delete rasterLayer.clipFold;
+    delete rasterLayer.maskSourceId;
+    delete rasterLayer.mask;
+    delete rasterLayer.effects;
+    delete rasterLayer.blendIf;
+    delete rasterLayer.animation;
+    delete rasterLayer.keyframes;
+    rasterLayer.visible = true;
+    rasterLayer.opacity = 1;
+    rasterLayer.fillOpacity = 1;
+    rasterLayer.blendMode = 'normal';
+    const rawManifest = { ...this.manifest, layers: [rasterLayer] } as Manifest;
+    const rendered = compose(rawManifest, this.snapshotAssets(), browserPlatform) as unknown as HTMLCanvasElement;
+    const W = rendered.width;
+    const H = rendered.height;
+    const ctx = rendered.getContext('2d');
+    if (!ctx) return null;
+    const pixels = ctx.getImageData(0, 0, W, H).data;
+    const sourceAssets = this.snapshotAssets();
+    // Crop disabled masks too: Ctrl+J keeps the mask editable, and re-enabling
+    // it later must reveal the same local pixels as the source layer.
+    const maskPlane = layer.mask
+      ? renderMaskPlane({ ...layer, mask: { ...layer.mask, enabled: true } }, sourceAssets, browserPlatform, { x: 0, y: 0, w: W, h: H })?.plane ?? null
+      : null;
+    const appliedMask = layer.mask?.enabled ? maskPlane : null;
+    let x0 = W, y0 = H, x1 = -1, y1 = -1;
+    const selectedAt = (x: number, y: number): number =>
+      x < selection.width && y < selection.height ? selection.mask[y * selection.width + x] ?? 0 : 0;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const p = y * W + x;
+        const alpha = pixels[p * 4 + 3] * selectedAt(x, y) * (appliedMask?.[p] ?? 255);
+        if (alpha > 0) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+      }
+    }
+    if (x1 < 0) return null;
+    const width = x1 - x0 + 1;
+    const height = y1 - y0 + 1;
+    const out = document.createElement('canvas');
+    out.width = width;
+    out.height = height;
+    const outCtx = out.getContext('2d')!;
+    const outImage = outCtx.createImageData(width, height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const src = ((y + y0) * W + x + x0) * 4;
+        const dst = (y * width + x) * 4;
+        outImage.data[dst] = pixels[src];
+        outImage.data[dst + 1] = pixels[src + 1];
+        outImage.data[dst + 2] = pixels[src + 2];
+        outImage.data[dst + 3] = Math.round(pixels[src + 3] * selectedAt(x + x0, y + y0) / 255);
+      }
+    }
+    outCtx.putImageData(outImage, 0, 0);
+
+    let maskDataUrl: string | null = null;
+    if (layer.mask && maskPlane) {
+      const maskCanvas = document.createElement('canvas');
+      maskCanvas.width = width;
+      maskCanvas.height = height;
+      const maskCtx = maskCanvas.getContext('2d')!;
+      const maskImage = maskCtx.createImageData(width, height);
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const src = (y + y0) * W + x + x0;
+          const dst = (y * width + x) * 4;
+          // The selection is part of the duplicated content, while the source
+          // mask remains an independent editable mask on the new layer.
+          const reveal = maskPlane[src];
+          maskImage.data[dst] = reveal;
+          maskImage.data[dst + 1] = reveal;
+          maskImage.data[dst + 2] = reveal;
+          maskImage.data[dst + 3] = 255;
+        }
+      }
+      maskCtx.putImageData(maskImage, 0, 0);
+      maskDataUrl = maskCanvas.toDataURL('image/png');
+    }
+    return { dataUrl: out.toDataURL('image/png'), maskDataUrl, width, height, x: x0, y: y0 };
   }
 
   /**
@@ -2414,16 +2683,66 @@ export class DocumentModel {
    * and over a stack the gap's side says whether the copies join it. The
    * copies become the selection. Returns their ids. `offset` (Alt+arrow)
    * moves each copy by that many document pixels in the same step.
+   * `selection` is only supplied by Ctrl+J; when present, each pixel layer is
+   * copied from the composited selection result and cropped to its own bounds.
    */
-  async duplicateLayers(ids: string[], gap?: { above: string | null; side: 'join' | 'above' | null }, offset?: { dx: number; dy: number }): Promise<string[]> {
+  async duplicateLayers(
+    ids: string[],
+    gap?: { above: string | null; side: 'join' | 'above' | null },
+    offset?: { dx: number; dy: number },
+    selection?: { mask: Uint8Array; width: number; height: number },
+  ): Promise<string[]> {
     const m = this.manifest;
     if (!m || !this.dir) return [];
     const sources = m.layers.filter((l) => ids.includes(l.id) && !l.isGroup && (l.kind !== 'image' || !!l.imageFile));
+    if (!sources.length) return [];
     const copiesOf = new Map<string, string>();
     const copies: Array<{ source: string; layer: Layer }> = [];
+    const stagedFiles = new Set<string>();
     const dir = this.dir;
+    const loadId = this.loadId;
+    const revision = this.editRevision;
+    const dirtyAtStart = this.dirty;
+    const ensureCurrent = (): void => {
+      if (loadId !== this.loadId || dir !== this.dir || revision !== this.editRevision || dirtyAtStart !== this.dirty) {
+        throw new Error('工程或内容已变化，复制已取消');
+      }
+    };
+    try {
+    const projectStat = await this.backend.statProject(dir);
+    ensureCurrent();
+    if (!projectStat) throw new Error('无法检查工程资源，已取消复制');
+    const occupiedIds = new Set(m.layers.map((layer) => layer.id));
+    for (const rel of Object.keys(projectStat.files)) {
+      const name = rel.slice(rel.lastIndexOf('/') + 1);
+      const dot = name.indexOf('.');
+      if (dot > 0) occupiedIds.add(name.slice(0, dot));
+    }
+    let fallbackId = 0;
+    const nextCopyId = (): string => {
+      const randomId = crypto.randomUUID instanceof Function ? crypto.randomUUID().slice(0, 8) : '';
+      if (randomId && !occupiedIds.has(randomId)) {
+        occupiedIds.add(randomId);
+        return randomId;
+      }
+      let candidate: string;
+      do {
+        candidate = `dup${(fallbackId++).toString(36).padStart(5, '0')}`;
+      } while (occupiedIds.has(candidate));
+      occupiedIds.add(candidate);
+      return candidate;
+    };
     for (const layer of sources) {
-      const newId = (crypto.randomUUID instanceof Function ? crypto.randomUUID() : `${Date.now()}-dup`).slice(0, 8);
+      ensureCurrent();
+      const selectionCopyable = layer.kind === 'image' || layer.kind === 'solid';
+      const selectedPayload = selection && selectionCopyable
+        ? this.selectionDuplicatePayload(layer.id, selection)
+        : null;
+      if (selection && selectionCopyable && !selectedPayload) {
+        this.onStatusHint?.('所选图层没有可复制的选区像素');
+        continue;
+      }
+      const newId = nextCopyId();
       const copy: Layer = structuredClone(layer);
       copy.id = newId;
       copy.name = `${layer.name} 拷贝`;
@@ -2432,14 +2751,20 @@ export class DocumentModel {
       // file still holds the last save's picture, and a mask made this session
       // has no file at all. Painted, the current picture is written to the
       // copy's own file as a save would write it; else the file is copied.
-      const carry = async (src: string, dst: string, painted: string | null): Promise<void> => {
+      const carry = async (dst: string, painted: string | null, src?: string): Promise<void> => {
+        stagedFiles.add(dst);
         if (painted) {
           await this.backendWriteImage(dst, painted);
+          ensureCurrent();
           this.dataUrls.set(dst, painted);
-          this.installAsset(dst, await loadBitmap(painted));
+          const asset = await loadBitmap(painted);
+          ensureCurrent();
+          this.installAsset(dst, asset);
           return;
         }
+        if (!src) throw new Error(`复制图层资源缺少来源：${dst}`);
         await this.backend.copyImage(dir, src, dst);
+        ensureCurrent();
         // load the copy as an asset so redo after undo still renders; a cold
         // source simply stays lazy — the copy is on disk either way
         const dataUrl = this.dataUrls.get(src);
@@ -2447,11 +2772,29 @@ export class DocumentModel {
         const asset = this.assets.get(src);
         if (asset) this.installAsset(dst, asset);
       };
-      if (layer.imageFile) {
+      if (selectedPayload && layer.kind === 'solid') {
+        const dst = `images/${newId}.png`;
+        await carry(dst, selectedPayload.dataUrl);
+        copy.kind = 'image';
+        copy.imageFile = dst;
+        delete copy.solid;
+        copy.transform = { x: selectedPayload.x, y: selectedPayload.y, width: selectedPayload.width, height: selectedPayload.height };
+      } else if (layer.imageFile) {
         const src = layer.imageFile;
         const dst = `images/${newId}${src.slice(src.lastIndexOf('.'))}`;
-        await carry(src, dst, this.exportPaintedPng(layer.id));
-        copy.imageFile = dst;
+        if (selectedPayload) {
+          await carry(dst, selectedPayload.dataUrl);
+          copy.imageFile = dst;
+          copy.transform = { x: selectedPayload.x, y: selectedPayload.y, width: selectedPayload.width, height: selectedPayload.height };
+          // Only transform and selection coverage are baked into the raster.
+          // Keep layer appearance controls editable; text/shape metadata no
+          // longer describes the newly cropped raster's local coordinates.
+          delete copy.text;
+          delete copy.shape;
+        } else {
+          await carry(dst, this.exportPaintedPng(layer.id), src);
+          copy.imageFile = dst;
+        }
       }
       // a mask's file is its own — it is overwritten in place (`writeMaskPixels`,
       // the save) — and named as `addMask` names one (`images/<id>.mask.png`).
@@ -2460,13 +2803,43 @@ export class DocumentModel {
       const maskFile = layer.mask?.file;
       if (maskFile) {
         const maskDst = `images/${newId}.mask${maskFile.slice(maskFile.lastIndexOf('.'))}`;
-        await carry(maskFile, maskDst, this.exportMaskPng(layer.id));
+        await carry(maskDst, selectedPayload?.maskDataUrl ?? this.exportMaskPng(layer.id), maskFile);
         copy.mask = { ...copy.mask!, file: maskDst };
+        if (selectedPayload?.maskDataUrl && copy.mask.maskLinked === false) {
+          // The selected payload's mask has already been rendered into the
+          // cropped document-space raster. Re-link it to the new crop; keeping
+          // the source's absolute maskPlacement would place it twice.
+          copy.mask.maskLinked = true;
+          delete copy.mask.maskPlacement;
+        }
       }
       copiesOf.set(layer.id, newId);
       copies.push({ source: layer.id, layer: copy });
     }
+    } catch (error) {
+      const cleanupErrors: string[] = [];
+      for (const rel of stagedFiles) {
+        try {
+          await this.backend.deleteProjectPath(dir, rel);
+        } catch (cleanupError) {
+          cleanupErrors.push(`${rel}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+        }
+        if (loadId === this.loadId && dir === this.dir) {
+          this.assets.delete(rel);
+          this.assetLru.delete(rel);
+          this.dataUrls.delete(rel);
+          this.deepAssets.delete(rel);
+          this.deepBases.delete(rel);
+        }
+      }
+      if (cleanupErrors.length) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`图层复制失败：${reason}；资源回滚失败：${cleanupErrors.join('；')}`, { cause: error });
+      }
+      throw error;
+    }
     if (!copies.length) return [];
+    ensureCurrent();
     const was = heldClips(m.layers);
     const stack = gap?.side === 'join' && gap.above != null ? stackUnder(m.layers, gap.above) : null;
     const activeCopy = copies.find((c) => c.source === this.activeLayerId)?.layer.id ?? copies[0].layer.id;
@@ -2527,35 +2900,59 @@ export class DocumentModel {
     return copies.map((c) => c.layer.id);
   }
 
-  /** Mirror the whole canvas horizontally (PS Flip Canvas): every layer's
-   *  transform flips and repositions around the canvas center. */
-  flipCanvas(axis: 'x' | 'y'): void {
-    if (!this.manifest) return;
-    const W = this.manifest.canvas.width;
-    const H = this.manifest.canvas.height;
-    this.withUndo(axis === 'x' ? '翻转画布(水平)' : '翻转画布(垂直)', (m) => {
+  /** Document reflections reverse the rotation as well as the local axis. */
+  async flipCanvas(axis: 'x' | 'y'): Promise<void> {
+    const horizontal = axis === 'x';
+    const size = horizontal ? 'width' : 'height';
+    const flip = horizontal ? 'flipX' : 'flipY';
+    await this.commitGeometry(horizontal ? '翻转画布(水平)' : '翻转画布(垂直)', async (m, replace) => {
+      const extent = m.canvas[size];
       for (const layer of m.layers) {
-        if (layer.kind !== 'image' || !layer.transform) continue;
-        const asset = this.assets.get(layer.imageFile ?? '');
-        const w = layer.transform.width ?? asset?.width ?? 0;
-        const h = layer.transform.height ?? asset?.height ?? 0;
-        if (axis === 'x') {
-          layer.transform.flipX = !layer.transform.flipX;
-          layer.transform.x = W - (layer.transform.x ?? 0) - w;
-        } else {
-          layer.transform.flipY = !layer.transform.flipY;
-          layer.transform.y = H - (layer.transform.y ?? 0) - h;
+        if (hasPixels(layer) && !layer.isGroup) {
+          const t = layer.transform ??= {};
+          const asset = this.painted.get(layer.id)?.store ?? this.assets.get(layer.imageFile ?? '');
+          const span = t[size] ?? (layer.kind === 'solid' ? extent : asset?.[size]);
+          if (span == null) throw new Error(`缺少图层尺寸：${layer.name ?? layer.id}`);
+          const origin = t[axis] ?? 0;
+          t[axis] = extent - origin - span;
+          t[flip] = !t[flip];
+          if (t.rotation) t.rotation = -t.rotation;
+          for (const k of layer.keyframes ?? []) {
+            if (k[axis] != null || k[size] != null) k[axis] = extent - (k[axis] ?? origin) - (k[size] ?? span);
+            if (k.rotation) k.rotation = -k.rotation;
+          }
         }
+        const mp = layer.mask?.maskLinked === false ? layer.mask.maskPlacement : undefined;
+        if (mp) mp[axis] = extent - mp[axis] - mp[size];
+        // An independent mask's rectangle cannot express a reflected pixel grid.
+        if (layer.mask && (mp || layer.isGroup)) await replace(layer, true, 1, 1, axis);
+      }
+      for (const g of m.guides ?? []) {
+        if ((g.axis === 'vertical') === horizontal) g.position = extent - g.position;
       }
     });
   }
 
-  /** Snapshot of assets with painted layers resolved to their live canvases. */
+  /** Resolve both channels from committed tiles, not stale import or display canvases. */
   snapshotAssets(): Map<string, DrawableImage> {
     const view = new Map(this.assets);
-    for (const [id, p] of this.painted) {
-      const layer = this.layers.find((l) => l.id === id);
-      if (layer?.imageFile) view.set(layer.imageFile, p.canvas);
+    for (const layer of this.layers) {
+      const pixels = this.painted.get(layer.id)?.store;
+      const mask = this.committedMaskAsset(layer);
+      if (pixels && layer.imageFile) view.set(layer.imageFile, rasterCanvas(pixels));
+      if (mask && layer.mask) view.set(layer.mask.file, mask);
+    }
+    return view;
+  }
+
+  async psdAssets(): Promise<Map<string, DrawableImage>> {
+    const id = this.loadId, revision = this.revision;
+    if (this.pendingAssetWrites) await this.pendingAssetWrites;
+    await this.ensureAssets(true);
+    if (id !== this.loadId || revision !== this.revision) throw new Error('工程已变化，请重新导出 PSD');
+    const view = this.snapshotAssets();
+    for (const rel of this.referencedFiles()) {
+      if (!view.has(rel)) throw new Error(`PSD 导出缺少资源：${rel}`);
     }
     return view;
   }
@@ -2599,16 +2996,31 @@ export class DocumentModel {
     if (!layer || !hasPixels(layer) || !this.manifest || !this.dir) return;
     const store = this.getMaskRaster(layer.id); // attaches a mask if missing
     if (!store) return;
-    for (const [, tile] of store.tiles) {
-      for (let i = 0; i < tile.length; i += 4) {
-        const luma = 255 - Math.round(0.2126 * tile[i] + 0.7152 * tile[i + 1] + 0.0722 * tile[i + 2]);
-        tile[i] = tile[i + 1] = tile[i + 2] = luma;
+    const before = new Map<string, Uint8ClampedArray>();
+    const after = new Map<string, Uint8ClampedArray>();
+    const keys: string[] = [];
+    for (const [tx, ty] of tileCoordsFor(0, 0, store.width, store.height)) {
+      const key = tileKey(tx, ty);
+      const tile = store.tiles.get(key);
+      if (!tile) continue;
+      before.set(key, tile.slice());
+      const next = tile.slice();
+      const cols = Math.min(TILE, store.width - tx * TILE);
+      const rows = Math.min(TILE, store.height - ty * TILE);
+      for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+        const i = (y * TILE + x) * 4;
+        const luma = 255 - Math.round(0.2126 * next[i] + 0.7152 * next[i + 1] + 0.0722 * next[i + 2]);
+        next[i] = next[i + 1] = next[i + 2] = luma;
+        next[i + 3] = 255;
       }
+      store.tiles.set(key, next);
+      after.set(key, next.slice());
+      keys.push(key);
     }
     const p = this.paintedMaskLayers.get(layer.id)!;
-    for (const key of store.tiles.keys()) p.dirtyTiles.add(key);
+    for (const key of keys) p.dirtyTiles.add(key);
     this.live.invalidateLayer(layer.id);
-    this.dirty = true;
+    this.pushPaintHistory(layer.id, '反相蒙版', before, after, keys, true);
     this.recompose();
   }
 
@@ -2618,102 +3030,184 @@ export class DocumentModel {
     return new Promise((resolve) => this.composite!.toBlob((b) => resolve(b), 'image/png'));
   }
 
-  /** Canvas Size (PS semantics): resize the canvas around an anchor; layers
-   *  keep their pixels, transforms shift by the offset. */
+  /** Crop and Canvas Size move the document origin without resampling. */
+  private reframe(label: string, width: number, height: number, dx: number, dy: number): void {
+    this.withUndo(label, m => {
+      for (const layer of m.layers) {
+        if (hasPixels(layer) && !layer.isGroup) {
+          const t = layer.transform ??= {};
+          // A solid's implicit size depends on the OLD canvas.
+          if (layer.kind === 'solid') {
+            t.width ??= m.canvas.width;
+            t.height ??= m.canvas.height;
+          }
+          t.x = (t.x ?? 0) + dx;
+          t.y = (t.y ?? 0) + dy;
+          for (const k of layer.keyframes ?? []) {
+            if (k.x != null) k.x += dx;
+            if (k.y != null) k.y += dy;
+          }
+        }
+        const mask = layer.mask;
+        if (layer.isGroup && mask && !(mask.maskLinked === false && mask.maskPlacement)) {
+          // Group masks otherwise stretch to the new canvas on every render.
+          mask.maskLinked = false;
+          mask.maskPlacement = { x: 0, y: 0, width: m.canvas.width, height: m.canvas.height };
+        }
+        if (mask?.maskLinked === false && mask.maskPlacement) {
+          mask.maskPlacement.x += dx;
+          mask.maskPlacement.y += dy;
+        }
+      }
+      for (const g of m.guides ?? []) g.position += g.axis === 'vertical' ? dx : dy;
+      Object.assign(m.canvas, { width, height });
+    });
+  }
+
   resizeCanvas(newW: number, newH: number, anchorX: 0 | 0.5 | 1, anchorY: 0 | 0.5 | 1): void {
     if (!this.manifest) return;
-    const oldW = this.manifest.canvas.width;
-    const oldH = this.manifest.canvas.height;
-    const dx = Math.round((oldW - newW) * anchorX);
-    const dy = Math.round((oldH - newH) * anchorY);
-    this.withUndo('画布大小', (m) => {
-      m.canvas = { width: newW, height: newH };
-      for (const layer of m.layers) {
-        if (layer.kind !== 'image' || !layer.transform) continue;
-        layer.transform.x = (layer.transform.x ?? 0) + dx;
-        layer.transform.y = (layer.transform.y ?? 0) + dy;
-      }
-    });
+    const { width, height } = this.manifest.canvas;
+    const w = Math.max(1, Math.round(newW)), h = Math.max(1, Math.round(newH));
+    if (w === width && h === height) return;
+    this.reframe('画布大小', w, h, Math.round((w - width) * anchorX), Math.round((h - height) * anchorY));
   }
 
-  /** Crop: canvas becomes rect, layer transforms shift by -x0/-y0. */
   crop(x0: number, y0: number, w: number, h: number): void {
-    if (!this.manifest) return;
-    this.withUndo('裁剪', (m) => {
-      m.canvas = { width: Math.max(1, Math.round(w)), height: Math.max(1, Math.round(h)) };
-      for (const layer of m.layers) {
-        if (layer.kind !== 'image' || !layer.transform) continue;
-        layer.transform.x = (layer.transform.x ?? 0) - x0;
-        layer.transform.y = (layer.transform.y ?? 0) - y0;
-      }
-      if (m.guides) {
-        for (const g of m.guides) g.position -= g.axis === 'vertical' ? x0 : y0;
-      }
-    });
+    this.reframe('裁剪', Math.max(1, Math.round(w)), Math.max(1, Math.round(h)), -x0, -y0);
   }
 
-  /** Image Size: resample every layer's pixels (and masks) to a new scale. */
-  async resizeImage(newW: number, newH: number): Promise<void> {
+  /** Geometry edits own new files, never the originals. Only publish the draft
+   *  (including its paint-store swaps) after the last write succeeds. */
+  private async commitGeometry(label: string, edit: (draft: Manifest, replace: (
+    layer: Layer, mask: boolean, sx: number, sy: number, mirror?: 'x' | 'y',
+  ) => Promise<void>) => Promise<void>): Promise<void> {
     if (!this.manifest || !this.dir) return;
-    const oldW = this.manifest.canvas.width;
-    const oldH = this.manifest.canvas.height;
-    const sx = newW / oldW;
-    const sy = newH / oldH;
-    const writes: Array<{ layerId: string; dataUrl: string; w: number; h: number }> = [];
-    this.withUndo('图像大小', (m) => {
-      m.canvas = { width: Math.round(newW), height: Math.round(newH) };
+    const dir = this.dir, load = this.loadId, revision = this.revision, dirty = this.dirty;
+    const before = this.snapshot(), draft = structuredClone(this.manifest);
+    const current = () => {
+      if (dir !== this.dir || load !== this.loadId || revision !== this.revision || dirty !== this.dirty) {
+        throw new Error(`工程或内容已变化，已取消${label}`);
+      }
+    };
+    if (this.pendingAssetWrites) await this.pendingAssetWrites;
+    current();
+    await this.ensureAssets(true);
+    current();
+    const staged = new Map<string, GeometryAsset>();
+    const swaps: PaintSwap[] = [];
+    let occupied: Set<string> | undefined;
+    let deep: Map<string, DeepAsset> | undefined;
+    const replace = async (layer: Layer, mask: boolean, sx: number, sy: number, mirror?: 'x' | 'y') => {
+      current();
+      if (!occupied) {
+        const stat = await this.backend.statProject(dir);
+        current();
+        if (!stat) throw new Error('无法检查工程资源');
+        occupied = new Set([...Object.keys(stat.files), ...projectFiles(draft)].map(rel => rel.toLowerCase()));
+      }
+      const src = mask ? layer.mask!.file : layer.imageFile!;
+      const store = mask ? this.paintedMasks.get(layer.id) : this.painted.get(layer.id)?.store;
+      const maskInput = mask && store ? this.committedMaskAsset(layer) : undefined;
+      const pixels = maskInput ?? store ?? this.assets.get(src);
+      if (!pixels) throw new Error(`缺少图像资源：${src}`);
+      const w = Math.max(1, Math.round(pixels.width * sx));
+      const h = Math.max(1, Math.round(pixels.height * sy));
+      let asset: GeometryAsset, ext = 'png';
+      if (this.deepAssets.has(src)) {
+        deep ??= this.live.effectiveDeepAssets();
+        const base = deep.get(src)!;
+        if (mask && store) throw new Error('暂不支持变换已绘制的高位深蒙版');
+        const kind = /\.exr$/i.test(src) ? 'exr' : /\.hdr$/i.test(src) ? 'hdr' : 'png16';
+        ext = kind === 'png16' ? 'png' : kind;
+        asset = await transformDeep(base, kind, w, h, mirror);
+      } else {
+        const cv = document.createElement('canvas');
+        cv.width = w; cv.height = h;
+        const ctx = cv.getContext('2d')!;
+        ctx.imageSmoothingEnabled = pixels.width !== w || pixels.height !== h;
+        ctx.imageSmoothingQuality = 'high';
+        if (mirror) {
+          ctx.translate(mirror === 'x' ? w : 0, mirror === 'y' ? h : 0);
+          ctx.scale(mirror === 'x' ? -1 : 1, mirror === 'y' ? -1 : 1);
+        }
+        const input = maskInput ?? (store ? rasterCanvas(store) : this.assets.get(src)!);
+        ctx.drawImage(input as CanvasImageSource, 0, 0, w, h);
+        const url = cv.toDataURL('image/png');
+        asset = { url, bitmap: await loadBitmap(url) };
+      }
+      current();
+      const id = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      let rel = `images/${id}.${ext}`;
+      for (let i = 1; occupied.has(rel.toLowerCase()); i++) rel = `images/${id}-${i}.${ext}`;
+      occupied.add(rel.toLowerCase());
+      // A backend can report failure after writing part or all of a file.
+      staged.set(rel, asset);
+      await this.backend.writeImage(dir, rel, asset.url);
+      current();
+      if (mask) layer.mask!.file = rel;
+      else layer.imageFile = rel;
+      swaps.push({ id: layer.id, mask });
+    };
+    try {
+      await edit(draft, replace);
+      current();
+      if (this.snapshot() !== before) throw new Error(`工程内容已变化，已取消${label}`);
+    } catch (error) {
+      const left: string[] = [];
+      for (const rel of staged.keys()) {
+        try { await this.backend.deleteProjectPath(dir, rel); }
+        catch { left.push(rel); }
+      }
+      if (left.length) throw new Error(`${String(error)}；回滚失败，请检查 ${dir}：${left.join('、')}`);
+      throw error;
+    }
+    for (const [rel, a] of staged) {
+      this.installAsset(rel, a.bitmap);
+      if (a.deep) {
+        this.dataUrls.set(rel, a.url);
+        this.deepAssets.set(rel, a.deep);
+        this.deepBases.set(rel, ditherQuantize(premultiply(a.deep.rgba), a.deep.width, a.deep.height));
+      }
+    }
+    this.manifest = draft;
+    this.pushManifestHistory(before, label, undefined, swaps.length ? swaps : undefined);
+  }
+
+  async resizeImage(newW: number, newH: number): Promise<void> {
+    if (!this.manifest) return;
+    const w = Math.max(1, Math.round(newW)), h = Math.max(1, Math.round(newH));
+    const sx = w / this.manifest.canvas.width, sy = h / this.manifest.canvas.height;
+    if (sx === 1 && sy === 1) return;
+    const scale = (r: NonNullable<Layer['transform']>) => {
+      if (r.x != null) r.x = Math.round(r.x * sx);
+      if (r.y != null) r.y = Math.round(r.y * sy);
+      if (r.width != null) r.width = Math.max(1, Math.round(r.width * sx));
+      if (r.height != null) r.height = Math.max(1, Math.round(r.height * sy));
+    };
+    await this.commitGeometry('图像大小', async (m, replace) => {
+      for (const layer of m.layers) {
+        if (hasPixels(layer) && !layer.isGroup) {
+          if (layer.animation && layer.imageFile) {
+            // Frame files share a single placement; keep their source set intact.
+            const first = this.assets.get(layer.imageFile);
+            if (!first) throw new Error(`缺少动画资源：${layer.imageFile}`);
+            const t = layer.transform ??= {};
+            t.width ??= first.width;
+            t.height ??= first.height;
+          } else if (layer.kind === 'image' && layer.imageFile) {
+            await replace(layer, false, sx, sy);
+          }
+          if (layer.transform) scale(layer.transform);
+          for (const k of layer.keyframes ?? []) scale(k);
+        }
+        if (layer.mask) {
+          if (layer.mask.maskLinked === false && layer.mask.maskPlacement) scale(layer.mask.maskPlacement);
+          await replace(layer, true, sx, sy);
+        }
+      }
+      for (const g of m.guides ?? []) g.position *= g.axis === 'vertical' ? sx : sy;
+      Object.assign(m.canvas, { width: w, height: h });
     });
-    for (const layer of this.layers) {
-      if (layer.kind !== 'image' || layer.isGroup || !layer.imageFile || !layer.transform) continue;
-      const src = this.painted.get(layer.id)?.canvas
-        ?? (this.assets.get(layer.imageFile) as HTMLCanvasElement | ImageBitmap | undefined);
-      if (!src) continue;
-      const t = layer.transform;
-      const oldWl = t.width ?? (src as ImageBitmap).width;
-      const oldHl = t.height ?? (src as ImageBitmap).height;
-      const nw = Math.max(1, Math.round(oldWl * sx));
-      const nh = Math.max(1, Math.round(oldHl * sy));
-      const cv = document.createElement('canvas');
-      cv.width = nw;
-      cv.height = nh;
-      const c2 = cv.getContext('2d')!;
-      c2.imageSmoothingQuality = 'high';
-      c2.drawImage(src as CanvasImageSource, 0, 0, nw, nh);
-      writes.push({ layerId: layer.id, dataUrl: cv.toDataURL('image/png'), w: nw, h: nh });
-    }
-    for (const w of writes) {
-      const layer = this.layers.find((l) => l.id === w.layerId)!;
-      await this.backend.writeImage(this.dir, layer.imageFile!, w.dataUrl);
-      this.dataUrls.set(layer.imageFile!, w.dataUrl);
-      this.installAsset(layer.imageFile!, await loadBitmap(w.dataUrl));
-      layer.transform!.width = w.w;
-      layer.transform!.height = w.h;
-      layer.transform!.x = Math.round((layer.transform!.x ?? 0) * sx);
-      layer.transform!.y = Math.round((layer.transform!.y ?? 0) * sy);
-      this.painted.delete(w.layerId);
-      this.paintedMasks.delete(w.layerId);
-      this.paintedMaskLayers.delete(w.layerId);
-    }
-    for (const layer of this.layers) {
-      if (layer.kind !== 'image' || !layer.mask) continue;
-      const src = this.assets.get(layer.mask.file) as HTMLCanvasElement | ImageBitmap | undefined;
-      if (!src) continue;
-      const nw = Math.max(1, Math.round(newW));
-      const nh = Math.max(1, Math.round(newH));
-      const cv = document.createElement('canvas');
-      cv.width = nw;
-      cv.height = nh;
-      const c2 = cv.getContext('2d')!;
-      c2.imageSmoothingQuality = 'high';
-      c2.drawImage(src as CanvasImageSource, 0, 0, nw, nh);
-      const dataUrl = cv.toDataURL('image/png');
-      await this.backend.writeImage(this.dir, layer.mask.file, dataUrl);
-      this.dataUrls.set(layer.mask.file, dataUrl);
-      this.installAsset(layer.mask.file, await loadBitmap(dataUrl));
-    }
-    this.live.invalidateAll();
-    this.dirty = true;
-    await this.save();
   }
 
   /** Trim (PS): crop away transparent borders of the composite. */
@@ -2779,9 +3273,14 @@ export class DocumentModel {
   async writeMaskPixels(layerId: string, dataUrl: string): Promise<void> {
     const layer = this.layers.find((l) => l.id === layerId);
     if (!layer?.mask?.file || !this.dir) return;
-    await this.backend.writeImage(this.dir, layer.mask.file, dataUrl);
-    this.dataUrls.set(layer.mask.file, dataUrl);
-    this.installAsset(layer.mask.file, await loadBitmap(dataUrl));
+    const id = this.loadId, rel = layer.mask.file;
+    const bitmap = await loadBitmap(dataUrl);
+    if (id !== this.loadId || !this.dir) return;
+    await this.backend.writeImage(this.dir, rel, dataUrl);
+    if (id !== this.loadId) return;
+    this.dataUrls.set(rel, dataUrl);
+    this.installAsset(rel, bitmap);
+    this.paintedMasks.delete(layerId);
     this.paintedMaskLayers.delete(layerId);
     this.live.invalidateAll();
   }
@@ -2848,18 +3347,20 @@ export class DocumentModel {
     return true;
   }
 
-  /** Adds an empty image layer above the active one; PNG materializes on save. */
+  /** Commit the complete, paintable layer and its focus as a single undo step. */
   async addEmptyLayer(): Promise<void> {
     if (!this.manifest || !this.dir) return;
     const id = (crypto.randomUUID instanceof Function ? crypto.randomUUID() : `${Date.now()}-l`).slice(0, 8);
-    const index = this.layers.findIndex((l) => l.id === this.activeLayerId);
-    this.withUndo('新建图层', (m) => {
-      m.layers.splice(index + 1, 0, { id, name: this.nextLayerName(m), kind: 'image' });
-    });
+    const loadId = this.loadId, dir = this.dir;
+    const imageFile = await this.writeBlankLayerPng(id);
+    if (!imageFile || loadId !== this.loadId || dir !== this.dir || !this.manifest) return;
+    const before = this.snapshot(), focus = this.layerFocus();
+    const index = this.layers.findIndex(l => l.id === focus.active);
     this.registerEmptyLayer(id);
+    this.layers.splice(index + 1, 0, { id, name: this.nextLayerName(), kind: 'image', imageFile });
+    this.selectedIds.clear();
     this.activeLayerId = id;
-    await this.materializeLayerPng(id);
-    this.recompose();
+    this.pushManifestHistory(before, '新建图层', focus);
   }
 }
 

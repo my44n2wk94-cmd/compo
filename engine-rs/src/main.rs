@@ -1203,7 +1203,7 @@ pub fn render_project_pub(dir: &Path) -> (u32, u32, Vec<u8>) {
 
 /// Streaming export-psd walk (psd-write.ts buildTree): groups become divider
 /// records, adjustment layers write the live records PSD itself has (the
-/// rest bake), image layers flatten ONE AT A TIME, pack their 4 RLE channels
+/// rest bake), image layers flatten ONE AT A TIME, pack RGBA and any user mask
 /// directly from the premultiplied unit into a sequential temp spill file
 /// (dropping each layer's pixels immediately), stream headers + spill straight
 /// into the output file, then render and stream the composite row-by-row.
@@ -1266,6 +1266,7 @@ fn export_psd_to_file(m: &Manifest, dir: &Path, out: &Path) -> u64 {
                     hidden,
                     clipping: false,
                     chan_lens,
+                    mask_len: None,
                     blocks: vec![],
                 });
                 walk(layers, Some(&layer.id), hidden, ctx, recs, report, spill, row_scratch, chan_scratch);
@@ -1280,6 +1281,7 @@ fn export_psd_to_file(m: &Manifest, dir: &Path, out: &Path) -> u64 {
                     hidden,
                     clipping,
                     chan_lens,
+                    mask_len: None,
                     blocks: vec![],
                 });
                 continue;
@@ -1299,6 +1301,7 @@ fn export_psd_to_file(m: &Manifest, dir: &Path, out: &Path) -> u64 {
                             hidden,
                             clipping,
                             chan_lens,
+                            mask_len: None,
                             blocks,
                         });
                     }
@@ -1318,7 +1321,7 @@ fn export_psd_to_file(m: &Manifest, dir: &Path, out: &Path) -> u64 {
             } else {
                 tree::flatten_layer_full(layer, ctx, &mut Vec::new())
             };
-            let Some(unit) = flattened else {
+            let Some((unit, mask)) = flattened else {
                 report.skipped.push(name);
                 continue;
             };
@@ -1360,6 +1363,25 @@ fn export_psd_to_file(m: &Manifest, dir: &Path, out: &Path) -> u64 {
             let left = (unit.x0 + bl) as i32;
             let top = (unit.y0 + bt) as i32;
             drop(unit);
+            let mask_len = mask.map(|plane| {
+                let dx = i64::from(left) - plane.x;
+                let dy = i64::from(top) - plane.y;
+                psd::write::pack_channel_rows(cw, ch, row_scratch, chan_scratch, |y, row| {
+                    // Cropping is based on the unmasked pixels, not the mask's
+                    // nonzero coverage. Effects can extend past the mask.
+                    row.fill(0);
+                    let sy = dy + y as i64;
+                    if sy < 0 || sy >= (plane.luma.len() / plane.width) as i64 { return; }
+                    let from = dx.max(0) as usize;
+                    let to = (-dx).max(0) as usize;
+                    let n = cw.saturating_sub(to).min(plane.width.saturating_sub(from));
+                    if n > 0 {
+                        let start = sy as usize * plane.width + from;
+                        row[to..to + n].copy_from_slice(&plane.luma[start..start + n]);
+                    }
+                });
+                spill.push(chan_scratch).unwrap_or_else(|e| fail(&format!("psd mask spill: {e}")))
+            });
             report.layers_written += 1;
             recs.push(psd::write::StagedRec {
                 name,
@@ -1374,6 +1396,7 @@ fn export_psd_to_file(m: &Manifest, dir: &Path, out: &Path) -> u64 {
                 hidden,
                 clipping,
                 chan_lens,
+                mask_len,
                 blocks: vec![],
             });
         }
@@ -1574,12 +1597,24 @@ fn deep_asset_from_bytes(bytes: &[u8], file: &str) -> Option<deep::DeepAsset> {
     let lower = file.to_lowercase();
     if lower.ends_with(".exr") {
         let r = exr::read_exr(bytes).unwrap_or_else(|e| fail(&format!("{file}: {e}")));
-        let rgba = r.rgba.iter().map(|&v| deep::srgb_encoded(v as f64) as f32).collect();
+        let mut rgba = r.rgba;
+        for p in (0..rgba.len()).step_by(4) {
+            for c in 0..3 {
+                rgba[p + c] = deep::srgb_encoded(rgba[p + c] as f64) as f32;
+            }
+            // EXR alpha is linear coverage; only RGB gets the color transfer.
+        }
         return Some(deep::DeepAsset { w: r.width as usize, h: r.height as usize, rgba });
     }
     if lower.ends_with(".hdr") {
         let r = hdr::read_hdr(bytes).unwrap_or_else(|e| fail(&format!("{file}: {e}")));
-        let rgba = r.rgba.iter().map(|&v| deep::srgb_encoded(v as f64) as f32).collect();
+        let mut rgba = r.rgba;
+        for p in (0..rgba.len()).step_by(4) {
+            for c in 0..3 {
+                rgba[p + c] = deep::srgb_encoded(rgba[p + c] as f64) as f32;
+            }
+            // HDR alpha is linear coverage; only RGB gets the color transfer.
+        }
         return Some(deep::DeepAsset { w: r.width as usize, h: r.height as usize, rgba });
     }
     if lower.ends_with(".dpx") {
@@ -2038,9 +2073,12 @@ pub(crate) fn affine_surface(src: &Rgba, t: &Transform, cw: u32, ch: u32) -> Opt
     #[inline] fn fract(v: f32) -> f32 { v - v.floor() }
     let tap = |coord: f32, k: f32, n: usize| -> usize { ((coord + k * 0.5).floor().max(0.0) as usize).min(n - 1) };
     let mut out = vec![0u8; rw * rh * 4];
-    // flips without scale/rotation keep smoothing OFF in the TS (nearest
-    // copy); any resampling turns 'high' on
-    let nearest = t.rotation == 0.0 && w == sw && h == sh;
+    // Match drawWithTransform: a quarter turn is a pixel permutation only
+    // when its rotated rectangle also lands on the pixel grid.
+    let swap = t.rotation % 180.0 != 0.0;
+    let (rw0, rh0) = if swap { (h, w) } else { (w, h) };
+    let aligned = t.rotation % 90.0 == 0.0 && (cx - rw0 / 2.0).fract() == 0.0 && (cy - rh0 / 2.0).fract() == 0.0;
+    let nearest = w == sw && h == sh && (t.rotation == 0.0 || aligned);
     for dy in 0..rh {
         for dx in 0..rw {
             let (gx, gy) = (dx as i32 - aaa_l, dy as i32 - aaa_t);
@@ -2363,6 +2401,81 @@ pub fn canvas_boundary(px: &mut [u8], table: &[u8]) {
 
 
 
+
+#[cfg(test)]
+#[test]
+fn aligned_quarter_turns_preserve_source_pixels() {
+    let src = Rgba { w: 4, h: 4, px: (0u8..16).flat_map(|i| [i * 13, 30, (i % 2) * 255, 255]).collect() };
+    for rotation in [90, 180, 270, -90] {
+        let t: Transform = serde_json::from_value(serde_json::json!({"rotation": rotation})).unwrap();
+        let (x, y, w, h, out) = affine_surface(&src, &t, 4, 4).unwrap();
+        assert_eq!((x, y, w, h), (0, 0, 4, 4));
+        for (i, px) in out.chunks_exact(4).enumerate() {
+            let (dx, dy) = (i % w, i / w);
+            let j = match rotation {
+                90 => (3 - dx) * 4 + dy,
+                180 => 15 - i,
+                _ => dx * 4 + 3 - dy,
+            };
+            assert_eq!(px, &src.px[4 * j..4 * j + 4], "{rotation} at {i}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod psd_export_tests {
+    use super::*;
+
+    #[test]
+    fn psd_keeps_layer_pixels_under_a_separate_mask() {
+        fn bytes(px: &Option<psd::PsdPixels>) -> &[u8] {
+            match px {
+                Some(psd::PsdPixels::U8 { data, .. }) => data,
+                _ => panic!("expected an 8-bit plane"),
+            }
+        }
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("compo-psd-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let out = dir.join("out.psd");
+        let red = [255, 0, 0, 255];
+        encode_png(&dir.join("paint.png"), 4, 1, &red.repeat(4));
+        let values = [255u8, 128, 0, 0];
+        let pixels: Vec<u8> = values.into_iter().flat_map(|v| [v, v, v, 255]).collect();
+        encode_png(&dir.join("mask.png"), 4, 1, &pixels);
+        for (x, flip, unlinked, expected) in [
+            (1, false, false, vec![255, 128, 0, 0]),
+            (-1, false, false, vec![128, 0, 0]),
+            (1, true, false, vec![0, 0, 128, 255]),
+            (1, false, true, vec![0, 255, 128, 0]),
+            (4, false, true, vec![0, 0]),
+        ] {
+            let mut mask = serde_json::json!({"file":"mask.png", "enabled":true});
+            if unlinked {
+                mask["maskLinked"] = false.into();
+                mask["maskPlacement"] = serde_json::json!({"x":2,"y":0,"width":4,"height":1});
+            }
+            let m: Manifest = serde_json::from_value(serde_json::json!({
+                "format":"compo-project", "version":13, "canvas":{"width":6,"height":1},
+                "layers":[{"id":"p","kind":"image","imageFile":"paint.png","mask":mask,
+                           "transform":{"x":x,"y":0,"flipX":flip}}]
+            })).unwrap();
+            export_psd_to_file(&m, &dir, &out);
+            let file = psd::parse(&fs::read(&out).unwrap(), false);
+            assert_eq!(file.children.len(), 1);
+            let layer = &file.children[0];
+            let mask = layer.mask.as_ref().expect("independent user mask");
+            assert_eq!((mask.left, mask.top, mask.right, mask.bottom), (x.max(0), 0, (x + 4).min(6), 1));
+            assert_eq!(bytes(&layer.canvas), red.repeat(expected.len()));
+            let gray: Vec<u8> = bytes(&mask.canvas).chunks_exact(4).map(|p| p[0]).collect();
+            assert_eq!(gray, expected);
+            let alpha: Vec<u8> = bytes(&file.canvas).chunks_exact(4).map(|p| p[3]).collect();
+            assert_eq!(&alpha[mask.left as usize..mask.right as usize], &expected);
+        }
+        for file in ["out.psd", "paint.png", "mask.png"] { fs::remove_file(dir.join(file)).unwrap(); }
+        fs::remove_dir(dir).unwrap();
+    }
+}
 
 #[cfg(test)]
 mod timelapse_tests {

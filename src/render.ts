@@ -38,7 +38,12 @@ async function png16ToAsset(png: Uint8Array, rows?: { rowStart: number; rowEnd: 
 async function exrToAsset(bytes: Uint8Array): Promise<DeepAsset> {
   const { rgba, width, height } = await readExr(bytes);
   const out = new Float32Array(rgba.length);
-  for (let i = 0; i < rgba.length; i++) out[i] = srgbEncoded(rgba[i]);
+  for (let p = 0; p < rgba.length; p += 4) {
+    out[p] = srgbEncoded(rgba[p]);
+    out[p + 1] = srgbEncoded(rgba[p + 1]);
+    out[p + 2] = srgbEncoded(rgba[p + 2]);
+    out[p + 3] = rgba[p + 3]; // alpha is coverage, not a color channel
+  }
   return { width, height, rgba: out };
 }
 

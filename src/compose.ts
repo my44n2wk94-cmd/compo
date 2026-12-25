@@ -324,7 +324,12 @@ export function drawWithTransform(
   const h = t?.height ?? naturalH;
   const cx = (t?.x ?? 0) + w / 2;
   const cy = (t?.y ?? 0) + h / 2;
-  const resampling = w !== naturalW || h !== naturalH || (t?.rotation ?? 0) !== 0;
+  // A quarter turn swaps the extents. Odd/even sides can land on a half-pixel.
+  const angle = t?.rotation ?? 0;
+  const swap = angle % 180 !== 0;
+  const aligned = angle % 90 === 0 && Number.isInteger(cx - (swap ? h : w) / 2)
+    && Number.isInteger(cy - (swap ? w : h) / 2);
+  const resampling = w !== naturalW || h !== naturalH || (angle !== 0 && !aligned);
   ctx.imageSmoothingEnabled = resampling;
   ctx.imageSmoothingQuality = 'high';
   ctx.save();
@@ -859,9 +864,10 @@ function renderSubtree(
       renderSubtree(sctx, fx, layer.id, 1, depth + 1, rect);
       const mcv = acquireScratch(fx, fx.W, fx.H);
       const mctx = mcv.surf.getContext('2d');
-      mctx.imageSmoothingEnabled = mimg.width !== fx.W || mimg.height !== fx.H;
-      mctx.imageSmoothingQuality = 'high';
       const mp = layer.mask?.maskLinked === false ? layer.mask.maskPlacement : undefined;
+      const mw = mp?.width ?? fx.W, mh = mp?.height ?? fx.H;
+      mctx.imageSmoothingEnabled = mimg.width !== mw || mimg.height !== mh;
+      mctx.imageSmoothingQuality = 'high';
       if (mp) mctx.drawImage(mimg, mp.x, mp.y, mp.width, mp.height);
       else mctx.drawImage(mimg, 0, 0, fx.W, fx.H);
       const mid = mctx.getImageData(0, 0, fx.W, fx.H).data;
@@ -1196,12 +1202,15 @@ export class TreeRenderer {
     return true;
   }
 
-  /** The layer's fully flattened unit in its tight document-space rect (no
-   *  full-canvas allocation) — for streaming exporters that trim directly. */
-  flattenedUnitTight(layerId: string): { surf: Surface; x: number; y: number; w: number; h: number } | null {
+  /** Tight pixels for streaming exporters. A separately stored raster mask
+   *  must not erase the colour data underneath it, or be applied twice.
+   *  Dependencies still resolve against their original masks. */
+  flattenedUnitTight(layerId: string, separateMask = false): { surf: Surface; x: number; y: number; w: number; h: number } | null {
     const layer = this.fx.byId.get(layerId);
     if (!layer) return null;
-    const unit = flattenWithDeps(layer, this.fx)?.full;
+    const unit = separateMask && layer.mask?.enabled
+      ? flattenWithDeps({ ...layer, mask: undefined }, { ...this.fx, memo: new Map(), sigs: new Map() })?.full
+      : flattenWithDeps(layer, this.fx)?.full;
     if (!unit) return null;
     return { surf: unit.surf, x: unit.x, y: unit.y, w: unit.w, h: unit.h };
   }

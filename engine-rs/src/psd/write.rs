@@ -651,8 +651,8 @@ impl Drop for ChannelSpill {
 }
 
 /// One layer record whose channel bytes have already been staged (either in a
-/// `ChannelSpill` or dropped after encoding) — holds only metadata and the 4
-/// channel byte lengths, never uncompressed pixels.
+/// `ChannelSpill` or dropped after encoding) — holds only metadata and channel
+/// byte lengths, never uncompressed pixels.
 pub struct StagedRec {
     pub name: String,
     pub kind: RecKind,
@@ -667,6 +667,8 @@ pub struct StagedRec {
     pub clipping: bool,
     /// Byte lengths of the 4 channels (`-1, 0, 1, 2`), including the 2-byte compression tag.
     pub chan_lens: [u32; 4],
+    /// User mask (-2), staged after RGB and cropped to the same rectangle.
+    pub mask_len: Option<u32>,
     pub blocks: Vec<(&'static str, usize, Vec<u8>)>,
 }
 
@@ -717,24 +719,26 @@ pub fn pack_channel_from_pm(
     row_scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) {
+    pack_channel_rows(cw, ch, row_scratch, out, |y, row| {
+        let row_base = ((bt + y) * bw + bl) * 4;
+        for (x, sample) in row.iter_mut().enumerate() {
+            let si = row_base + x * 4;
+            *sample = if off == 3 { pm[si + 3] } else { uenc(pm[si + 3], pm[si + off]) };
+        }
+    });
+}
+
+/// RGB, transparency and user masks share the same PackBits row table.
+pub fn pack_channel_rows(
+    cw: usize, ch: usize, row_scratch: &mut Vec<u8>, out: &mut Vec<u8>,
+    mut fill_row: impl FnMut(usize, &mut [u8]),
+) {
     out.clear();
-    let data_start = 2 + ch * 2;
-    out.resize(data_start, 0);
-    out[0] = 0;
+    out.resize(2 + ch * 2, 0);
     out[1] = 1; // RLE
     row_scratch.resize(cw, 0);
     for y in 0..ch {
-        let row_base = ((bt + y) * bw + bl) * 4;
-        if off == 3 {
-            for x in 0..cw {
-                row_scratch[x] = pm[row_base + x * 4 + 3];
-            }
-        } else {
-            for x in 0..cw {
-                let si = row_base + x * 4;
-                row_scratch[x] = uenc(pm[si + 3], pm[si + off]);
-            }
-        }
+        fill_row(y, row_scratch);
         let before = out.len();
         pack_bits_row(row_scratch, out);
         let row_len = (out.len() - before) as u16;
@@ -754,10 +758,14 @@ fn write_staged_record_header(w: &mut W, rec: &StagedRec) {
     w.i32(l);
     w.i32(b);
     w.i32(r);
-    w.u16(4);
+    w.u16(if rec.mask_len.is_some() { 5 } else { 4 });
     for (slot, id) in [-1i16, 0, 1, 2].into_iter().enumerate() {
         w.i16(id);
         w.u32(rec.chan_lens[slot]);
+    }
+    if let Some(len) = rec.mask_len {
+        w.i16(-2);
+        w.u32(len);
     }
     w.sig("8BIM");
     w.sig(rec.blend_sig);
@@ -773,7 +781,17 @@ fn write_staged_record_header(w: &mut W, rec: &StagedRec) {
     w.u8(flags);
     w.u8(0);
     w.section(1, false, |w| {
-        w.section(1, false, |_| {});
+        w.section(1, false, |w| {
+            if rec.mask_len.is_some() {
+                w.i32(t);
+                w.i32(l);
+                w.i32(b);
+                w.i32(r);
+                w.u8(255); // outside the layer rectangle: reveal
+                w.u8(0); // enabled, document coordinates
+                w.zeros(2);
+            }
+        });
         w.section(1, false, |_| {});
         w.pascal(&rec.name, 4);
         w.sig("8BIM");
@@ -818,7 +836,7 @@ pub fn write_psd_header_and_layers<Dst: Write + Seek>(
     let mut total_chan_bytes = 0u64;
     for rec in recs {
         write_staged_record_header(&mut hdr_buf, rec);
-        for &cl in &rec.chan_lens {
+        for &cl in rec.chan_lens.iter().chain(rec.mask_len.iter()) {
             total_chan_bytes += cl as u64;
         }
     }
@@ -1147,19 +1165,19 @@ mod tests {
                     name: "</Layer group>".into(), kind: RecKind::Divider(3),
                     left: 0, top: 0, right: 0, bottom: 0, has_pixels: false,
                     opacity: 1.0, blend_sig: "norm", hidden: false, clipping: false,
-                    chan_lens: e1, blocks: vec![],
+                    chan_lens: e1, mask_len: None, blocks: vec![],
                 },
                 StagedRec {
                     name: "pix".into(), kind: RecKind::Pixel,
                     left: 2, top: 3, right: 10, bottom: 9, has_pixels: true,
                     opacity: 0.75, blend_sig: "mul ", hidden: false, clipping: true,
-                    chan_lens: plens, blocks: vec![],
+                    chan_lens: plens, mask_len: None, blocks: vec![],
                 },
                 StagedRec {
                     name: "grp".into(), kind: RecKind::Divider(1),
                     left: 0, top: 0, right: 0, bottom: 0, has_pixels: false,
                     opacity: 0.9, blend_sig: "norm", hidden: false, clipping: false,
-                    chan_lens: e2, blocks: vec![],
+                    chan_lens: e2, mask_len: None, blocks: vec![],
                 },
             ];
             let mut cur = Cursor::new(Vec::new());

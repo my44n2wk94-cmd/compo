@@ -589,7 +589,8 @@ function encodeLayerRecords(
         continue;
       }
       if (layer.kind !== 'image' && layer.kind !== 'solid') continue;
-      const unit = renderer.flattenedUnitTight(layer.id);
+      // The editable -2 channel below carries the mask, not the layer alpha.
+      const unit = renderer.flattenedUnitTight(layer.id, true);
       if (!unit) continue;
 
       const sx0 = Math.max(0, -unit.x);

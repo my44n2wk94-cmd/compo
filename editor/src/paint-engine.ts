@@ -125,8 +125,8 @@ async function modInstantiate(bytes: ArrayBuffer): Promise<WasmExports> {
   return e;
 }
 
-function unpackDamage(packed: number): PaintDamage {
-  const big = BigInt(packed);
+function unpackDamage(big: bigint): PaintDamage {
+  // The packed i64 exceeds Number's 53-bit precision; decode before converting.
   return {
     x0: Number((big >> 48n) & 0xffffn),
     y0: Number((big >> 32n) & 0xffffn),
@@ -178,8 +178,8 @@ function wrap(e: WasmExports): PaintEngine {
         },
         composite() {
           if (dead) throw new Error('live stroke: freed');
-          const packed = Number(e.wasm_renderer_composite(handle, ptr));
-          if (packed < 0) throw new Error('paint wasm: composite failed');
+          const packed = e.wasm_renderer_composite(handle, ptr);
+          if (packed < 0n) throw new Error('paint wasm: composite failed');
           return unpackDamage(packed);
         },
         finish() {
@@ -255,11 +255,10 @@ function wrap(e: WasmExports): PaintEngine {
           const opBytes = new TextEncoder().encode(JSON.stringify(op));
           const { ptr: opPtr, view: opView } = alloc(opBytes.length);
           opView.set(opBytes);
-          let packed: number;
+          let packed: bigint;
           try {
             if (context === undefined) {
-              // i64 ABI: read as BigInt, convert once
-              packed = Number(e.wasm_stroke_safe(ptr, width, height, opPtr, opBytes.length));
+              packed = e.wasm_stroke_safe(ptr, width, height, opPtr, opBytes.length);
             } else {
               if (!e.wasm_stroke_safe_ctx) throw new Error('paint wasm: this shell predates stroke context (ABI 1) — rebuild it with npm run engine:wasm');
               let selPtr = 0;
@@ -271,7 +270,7 @@ function wrap(e: WasmExports): PaintEngine {
                 new Uint8Array(e.memory.buffer, selPtr, selLen).set(context.selection);
               }
               try {
-                packed = Number(e.wasm_stroke_safe_ctx(ptr, width, height, opPtr, opBytes.length, selPtr, context.lockAlpha ? 1 : 0));
+                packed = e.wasm_stroke_safe_ctx(ptr, width, height, opPtr, opBytes.length, selPtr, context.lockAlpha ? 1 : 0);
               } finally {
                 if (selLen) e.wasm_free(selPtr, selLen);
               }
@@ -279,12 +278,8 @@ function wrap(e: WasmExports): PaintEngine {
           } finally {
             e.wasm_free(opPtr, opBytes.length);
           }
-          if (packed < 0) throw new Error('paint wasm: the stroke failed (bad op or a panic)');
-          const x0 = Number((BigInt(packed) >> 48n) & 0xffffn);
-          const y0 = Number((BigInt(packed) >> 32n) & 0xffffn);
-          const x1 = Number((BigInt(packed) >> 16n) & 0xffffn);
-          const y1 = Number(BigInt(packed) & 0xffffn);
-          return { x0, y0, x1, y1 };
+          if (packed < 0n) throw new Error('paint wasm: the stroke failed (bad op or a panic)');
+          return unpackDamage(packed);
         },
         free() {
           if (dead) return;

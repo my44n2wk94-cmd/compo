@@ -79,6 +79,7 @@ const DEFAULTS: Binding[] = [
   { id: 'toolBurn', label: '工具：加深', key: 'shift+o' },
   { id: 'toolSmudge', label: '工具：涂抹', key: '' },
   { id: 'toolRotateView', label: '工具：旋转视图', key: 'r' },
+  { id: 'toggleClip', label: '创建或释放剪贴蒙版', key: 'ctrl+alt+g' },
   { id: 'groupLayers', label: '成组', key: 'ctrl+g' },
   { id: 'ungroupLayers', label: '解组', key: 'ctrl+shift+g' },
   { id: 'invertPixels', label: '像素反相', key: 'ctrl+i' },
@@ -93,6 +94,20 @@ const DEFAULTS: Binding[] = [
 ];
 
 const STORAGE_KEY = 'compo.keymap.v1';
+
+type KeyInput = Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey' | 'key'>;
+
+/** Recording and dispatch must agree, even on the first modifier keydown. */
+export function keyComboFromEvent(e: KeyInput): string | null {
+  const key = e.key.toLowerCase();
+  if (!key || ['shift', 'control', 'meta', 'alt', 'altgraph', 'dead', 'unidentified'].includes(key)) return null;
+  const parts: string[] = [];
+  if (e.ctrlKey || e.metaKey) parts.push('ctrl');
+  if (e.shiftKey) parts.push('shift');
+  if (e.altKey) parts.push('alt');
+  parts.push(e.shiftKey && key === '{' ? '[' : e.shiftKey && key === '}' ? ']' : key);
+  return parts.join('+');
+}
 
 /** A second key a command always answers to, besides the one the keymap
  *  binds: the manual and the command list name both for 重做, and only
@@ -147,17 +162,19 @@ export class Keymap {
   }
 
   /** Finds the binding id whose key matches the event, null if none. */
-  match(e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean; key: string }): string | null {
-    const parts: string[] = [];
-    if (e.ctrlKey || e.metaKey) parts.push('ctrl');
-    if (e.shiftKey) parts.push('shift');
-    const k = e.key.toLowerCase();
-    if (k !== 'shift' && k !== 'control' && k !== 'meta' && k !== 'alt') parts.push(k);
-    const combo = parts.join('+');
-    for (const b of this.all()) {
-      if (combo && b.key === combo) return b.id;
+  match(e: KeyInput): string | null {
+    const combo = keyComboFromEvent(e);
+    if (!combo) return null;
+    const bindings = this.all();
+    for (const b of bindings) {
+      if (b.key === combo) return b.id;
     }
-    for (const [id, keys] of Object.entries(ALIASES)) if (combo && keys.includes(combo)) return id;
+    // Alt modifies nudge into duplicate-and-move, not arbitrary commands.
+    if (e.altKey && !e.ctrlKey && !e.metaKey && /^arrow(left|right|up|down)$/i.test(e.key)) {
+      const base = combo.replace('alt+', '');
+      return bindings.find((b) => b.id.startsWith('nudge') && b.key === base)?.id ?? null;
+    }
+    for (const [id, keys] of Object.entries(ALIASES)) if (keys.includes(combo)) return id;
     return null;
   }
 }
